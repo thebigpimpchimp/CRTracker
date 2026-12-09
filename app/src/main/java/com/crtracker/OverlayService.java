@@ -48,6 +48,8 @@ public class OverlayService extends Service implements Match.Listener {
 
     private static final String CHANNEL = "overlay";
     public static boolean running = false;
+    private static OverlayService instance;
+    private boolean tempHidden = false;
 
     private static final int BLUE = Color.rgb(60, 140, 255);
     private static final int RED = Color.rgb(255, 75, 75);
@@ -122,6 +124,8 @@ public class OverlayService extends Service implements Match.Listener {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (running) return START_NOT_STICKY;
         running = true;
+        instance = this;
+        new Prefs(this).applyCostOverrides();
         startAsForeground();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         sp = getSharedPreferences("overlay", MODE_PRIVATE);
@@ -144,6 +148,7 @@ public class OverlayService extends Service implements Match.Listener {
     @Override
     public void onDestroy() {
         running = false;
+        instance = null;
         main.removeCallbacks(ticker);
         match.removeListener(this);
         if (controlWin != null) for (Win w : new Win[]{controlWin, redWin, blueWin}) removeSafely(w.view);
@@ -175,7 +180,7 @@ public class OverlayService extends Service implements Match.Listener {
     private void show(Win w) {
         removeSafely(w.view);
         w.view = null;
-        if (!w.visible) return;
+        if (!w.visible || tempHidden) return;
         s = w.scale;
         w.builder.run();          // sets w.view
         s = 1f;
@@ -184,6 +189,32 @@ public class OverlayService extends Service implements Match.Listener {
         lp.y = w.y;
         wm.addView(w.view, lp);
         refresh();
+    }
+
+    /** Hides every overlay window while the Snap screen is open, then brings them back. */
+    static void setTemporarilyHidden(boolean hidden) {
+        OverlayService o = instance;
+        if (o == null || o.tempHidden == hidden) return;
+        o.tempHidden = hidden;
+        for (Win w : new Win[]{o.controlWin, o.redWin, o.blueWin}) {
+            if (hidden) {
+                o.removeSafely(w.view);
+                w.view = null;
+            } else {
+                o.show(w);
+            }
+        }
+        if (hidden) o.removeSafely(o.picker);
+    }
+
+    private void openSnap() {
+        if (!CaptureService.running) {
+            android.widget.Toast.makeText(getApplicationContext(),
+                    "Start screen reading in the app first", android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        SnapActivity.pending = CaptureService.snapshot();   // grab the last ~2.5 s right now
+        startActivity(new Intent(this, SnapActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 
     private void setVisible(Win w, boolean visible) {
@@ -215,6 +246,7 @@ public class OverlayService extends Service implements Match.Listener {
             bar.addView(button("+1s", v -> match.shiftClock(1)));
             multBtn = button("auto", v -> match.cycleMultiplier());
             bar.addView(multBtn);
+            bar.addView(button("Snap", v -> openSnap()));
             bar.addView(button("Undo", v -> match.undo()));
             bar.addView(button("Reset", v -> match.reset()));
             blueToggle = button("Blue", v -> setVisible(blueWin, !blueWin.visible));
@@ -228,6 +260,7 @@ public class OverlayService extends Service implements Match.Listener {
             }));
             bar.addView(button("✕", v -> stopSelf()));
         } else {
+            bar.addView(button("Snap", v -> openSnap()));
             playPauseBtn = null;
             multBtn = null;
             blueToggle = null;
@@ -314,7 +347,7 @@ public class OverlayService extends Service implements Match.Listener {
 
         win.view = panel;
         // build the tap buttons at the same scale as the rest of the panel
-        rebuildDeckRow(side, pv, match.player(side).revealed(), win.scale);
+        rebuildDeckRow(side, pv, match.player(side), win.scale);
         makeDraggable(win, name);
         makeResizable(win, corner);
     }
@@ -324,8 +357,22 @@ public class OverlayService extends Service implements Match.Listener {
         if (redViews.deckRow != null) redViews.deckRow.setVisibility(showDeckRows ? View.VISIBLE : View.GONE);
     }
 
-    private void rebuildDeckRow(Match.Side side, PanelViews pv, List<String> revealed, float scale) {
-        String key = String.join(",", revealed);
+    /**
+     * Tap row: one button per card seen from this player, then one ⚡ button per ability
+     * they have (a champion seen, or an ability already used), then "+" for anything new.
+     */
+    private void rebuildDeckRow(Match.Side side, PanelViews pv, PlayerTracker p, float scale) {
+        List<String> revealed = p.revealed();
+        List<String> abilities = new java.util.ArrayList<>();
+        for (String id : revealed) {
+            String a = CardDb.abilityOf(id);
+            // champions always have their ability; heroes look like normal cards, so their
+            // ability button only appears once it has been used
+            if (a != null && isChampion(id) && !abilities.contains(a)) abilities.add(a);
+        }
+        for (String a : p.abilitiesUsed()) if (!abilities.contains(a)) abilities.add(a);
+
+        String key = String.join(",", revealed) + "|" + String.join(",", abilities);
         if (key.equals(pv.deckKey) || pv.deckRow == null) return;
         pv.deckKey = key;
         float saved = s;
@@ -335,9 +382,22 @@ public class OverlayService extends Service implements Match.Listener {
             CardDb.Card c = CardDb.get(id);
             pv.deckRow.addView(button(c == null ? id : c.shortName(), v -> match.play(side, id)));
         }
-        if (revealed.size() < 8) pv.deckRow.addView(button(" + ", v -> openPicker(side)));
+        for (String a : abilities) {
+            CardDb.Card c = CardDb.get(a);
+            if (c == null) continue;
+            TextView b = button(c.shortName(), v -> match.play(side, a));
+            ((GradientDrawable) b.getBackground()).setColor(Color.argb(255, 90, 60, 110));
+            pv.deckRow.addView(b);
+        }
+        pv.deckRow.addView(button(" + ", v -> openPicker(side)));
         s = saved;
     }
+
+    private static final java.util.Set<String> CHAMPIONS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "archer_queen", "golden_knight", "skeleton_king", "mighty_miner", "monk",
+            "little_prince", "goblinstein", "boss_bandit", "barbarian_king"));
+
+    private static boolean isChampion(String id) { return CHAMPIONS.contains(id); }
 
     // ---- card picker --------------------------------------------------------------------
 
@@ -371,7 +431,8 @@ public class OverlayService extends Service implements Match.Listener {
             for (CardDb.Card c : CardDb.all()) {
                 if (!q.isEmpty() && !c.name.toLowerCase(Locale.ROOT).contains(q)) continue;
                 String costLabel = c.id.equals(CardDb.MIRROR) ? "+1" : String.valueOf(c.cost);
-                TextView b = button(c.name + " (" + costLabel + ")", v -> {
+                String text = c.ability ? "⚡" + c.name + " (" + costLabel + ")" : c.name + " (" + costLabel + ")";
+                TextView b = button(text, v -> {
                     match.play(side, c.id);
                     removeSafely(picker);
                 });
@@ -438,7 +499,7 @@ public class OverlayService extends Service implements Match.Listener {
         String next = p.next();
         CardDb.Card nc = next == null ? null : CardDb.get(next);
         pv.nextText.setText("next: " + (nc == null ? "?" : nc.shortName()));
-        rebuildDeckRow(side, pv, p.revealed(), scale);
+        rebuildDeckRow(side, pv, p, scale);
     }
 
     private String costLabel(Match.Side side, CardDb.Card c) {

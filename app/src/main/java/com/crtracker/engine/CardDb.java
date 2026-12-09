@@ -20,30 +20,57 @@ public final class CardDb {
     public static final class Card {
         public final String id;
         public final String name;
-        public final int cost;
+        public final int defaultCost;
+        public int cost;
+        /** Champion/Hero ability: costs elixir but is not a card in the cycle. */
+        public final boolean ability;
+        private final String shortLabel;
 
-        Card(String id, String name, int cost) {
+        Card(String id, String name, int cost, boolean ability, String shortLabel) {
             this.id = id;
             this.name = name;
-            this.cost = cost;
+            this.cost = this.defaultCost = cost;
+            this.ability = ability;
+            this.shortLabel = shortLabel;
         }
 
         /** Short label for the overlay boxes. */
         public String shortName() {
+            if (shortLabel != null) return shortLabel;
             return name.length() <= 9 ? name : name.substring(0, 8) + ".";
         }
     }
 
     public static final String MIRROR = "mirror";
+    public static final String ABILITY_PREFIX = "ability_";
+
+    // Match events that screen reading can recognise (not cards).
+    public static final String EVENT_MATCH_START = "event_match_start";
+    public static final String EVENT_DOUBLE = "event_double_elixir";
+    public static final String EVENT_OVERTIME = "event_overtime";
+    public static final String EVENT_TRIPLE = "event_triple_elixir";
+    public static final String EVENT_MATCH_END = "event_match_end";
+    /** Event id -> label, in the order shown when teaching. */
+    public static final Map<String, String> EVENTS = new LinkedHashMap<>();
 
     private static final Map<String, Card> CARDS = new LinkedHashMap<>();
+    private static final Map<String, String> ABILITY_OF = new java.util.HashMap<>();
 
     private static void c(String name, int cost) {
         String id = name.toLowerCase()
                 .replace(".", "")
                 .replace("-", "_")
                 .replace(" ", "_");
-        CARDS.put(id, new Card(id, name, cost));
+        CARDS.put(id, new Card(id, name, cost, false, null));
+    }
+
+    /** Champion/Hero ability. Its id is "ability_" + the owning card's id. */
+    private static void a(String ownerName, String abilityName, int cost) {
+        String owner = ownerName.toLowerCase().replace(".", "").replace("-", "_").replace(" ", "_");
+        String id = ABILITY_PREFIX + owner;
+        String label = "⚡" + (abilityName.length() <= 8 ? abilityName : abilityName.substring(0, 7) + ".");
+        CARDS.put(id, new Card(id, abilityName + " (" + ownerName + " ability)", cost, true, label));
+        ABILITY_OF.put(owner, id);
     }
 
     static {
@@ -73,6 +100,7 @@ public final class CardDb {
         c("Goblin Giant", 6); c("Boss Bandit", 6);
         c("P.E.K.K.A", 7); c("Lava Hound", 7); c("Royal Recruits", 7); c("Mega Knight", 7);
         c("Electro Giant", 7);
+        c("Barbarian King", 7);
         c("Golem", 8);
         c("Three Musketeers", 9);
         // Spells
@@ -90,7 +118,84 @@ public final class CardDb {
         c("Inferno Tower", 5); c("Goblin Hut", 5);
         c("Barbarian Hut", 6); c("Elixir Collector", 6); c("X-Bow", 6);
         // Mirror: cost resolved at play time
-        CARDS.put(MIRROR, new Card(MIRROR, "Mirror", 0));
+        CARDS.put(MIRROR, new Card(MIRROR, "Mirror", 0, false, null));
+
+        // Champion abilities
+        a("Archer Queen", "Cloaking Cape", 1);
+        a("Golden Knight", "Dashing Dash", 1);
+        a("Skeleton King", "Soul Summoning", 2);
+        a("Mighty Miner", "Explosive Escape", 1);
+        a("Monk", "Pensive Protection", 1);
+        a("Little Prince", "Royal Rescue", 3);
+        a("Goblinstein", "Lightning Link", 2);
+        a("Boss Bandit", "Getaway Grenade", 1);
+        a("Barbarian King", "Gauntlet Grab", 3);   // pre-release figure, check in game
+        // Hero abilities (the Hero is the normal card, e.g. Hero Knight = Knight)
+        a("Knight", "Triumphant Taunt", 2);
+        a("Giant", "Heroic Hurl", 2);
+        a("Mini P.E.K.K.A", "Breakfast Boost", 1);
+        a("Musketeer", "Trusty Turret", 3);
+        a("Ice Golem", "Snowstorm", 2);
+        a("Wizard", "Fiery Flight", 1);
+
+        EVENTS.put(EVENT_MATCH_START, "⏱ Match start");
+        EVENTS.put(EVENT_DOUBLE, "⏱ Double elixir starts");
+        EVENTS.put(EVENT_OVERTIME, "⏱ Overtime starts");
+        EVENTS.put(EVENT_TRIPLE, "⏱ Triple elixir starts");
+        EVENTS.put(EVENT_MATCH_END, "⏱ Match over");
+    }
+
+    public static boolean isAbility(String id) {
+        Card c = CARDS.get(id);
+        return c != null && c.ability;
+    }
+
+    public static boolean isEvent(String id) {
+        return id != null && EVENTS.containsKey(id);
+    }
+
+    /** The ability id for a champion/hero card, or null. */
+    public static String abilityOf(String cardId) {
+        return ABILITY_OF.get(cardId);
+    }
+
+    /**
+     * Applies cost changes typed by the user, e.g. "hog_rider=4, ability_knight=2".
+     * Lines or commas both work. An unknown "ability_xxx" id adds a new ability.
+     * Everything not mentioned goes back to its default cost. Returns problems found.
+     */
+    public static synchronized List<String> applyOverrides(String text) {
+        for (Card c : CARDS.values()) c.cost = c.defaultCost;
+        List<String> problems = new ArrayList<>();
+        if (text == null) return problems;
+        for (String part : text.split("[,\\n;]")) {
+            String p = part.trim();
+            if (p.isEmpty()) continue;
+            int eq = p.indexOf('=');
+            if (eq < 0) { problems.add(p); continue; }
+            String id = p.substring(0, eq).trim().toLowerCase()
+                    .replace(".", "").replace("-", "_").replace(" ", "_");
+            int cost;
+            try {
+                cost = Integer.parseInt(p.substring(eq + 1).trim());
+            } catch (NumberFormatException e) {
+                problems.add(p);
+                continue;
+            }
+            if (cost < 0 || cost > 10) { problems.add(p); continue; }
+            Card c = CARDS.get(id);
+            if (c != null) {
+                c.cost = cost;
+            } else if (id.startsWith(ABILITY_PREFIX) && id.length() > ABILITY_PREFIX.length()) {
+                String owner = id.substring(ABILITY_PREFIX.length());
+                String label = "⚡" + (owner.length() <= 8 ? owner : owner.substring(0, 7) + ".");
+                CARDS.put(id, new Card(id, owner.replace("_", " ") + " ability", cost, true, label));
+                if (exists(owner)) ABILITY_OF.put(owner, id);
+            } else {
+                problems.add(p);
+            }
+        }
+        return problems;
     }
 
     private CardDb() {}
@@ -110,15 +215,25 @@ public final class CardDb {
         return list;
     }
 
-    /** Turns a file name such as "Hog Rider.png" or "hog_rider.png" into a card id, or null. */
+    /**
+     * Turns a template file name into a card, ability or event id, or null.
+     * Accepts "Hog Rider.png", "hog_rider_2.png", and app-made "hog_rider__cw270_123.png".
+     */
     public static String idFromFileName(String fileName) {
         String base = fileName;
         int dot = base.lastIndexOf('.');
         if (dot > 0) base = base.substring(0, dot);
+        base = base.replaceAll("__cw\\d+.*$", "");
         String id = base.toLowerCase().replace(".", "").replace("-", "_").replace(" ", "_");
+        if (exists(id) || isEvent(id)) return id;
         // allow "hog_rider_2" etc. for several templates of one card
-        if (exists(id)) return id;
         String trimmed = id.replaceAll("_\\d+$", "");
-        return exists(trimmed) ? trimmed : null;
+        return exists(trimmed) || isEvent(trimmed) ? trimmed : null;
+    }
+
+    /** Capture width a template was made at ("..__cw270..."), or 0 for a full-size crop. */
+    public static int captureWidthFromFileName(String fileName) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("__cw(\\d+)").matcher(fileName);
+        return m.find() ? Integer.parseInt(m.group(1)) : 0;
     }
 }

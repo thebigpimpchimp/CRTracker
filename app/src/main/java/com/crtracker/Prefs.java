@@ -34,6 +34,19 @@ public final class Prefs {
                 .apply();
     }
 
+    /** User's cost changes, e.g. "hog_rider=5, ability_hero_valkyrie=2". */
+    public String costOverrides() { return sp.getString("costOverrides", ""); }
+
+    /** Saves and applies cost changes; returns the parts that couldn't be understood. */
+    public java.util.List<String> setCostOverrides(String text) {
+        sp.edit().putString("costOverrides", text).apply();
+        return com.crtracker.engine.CardDb.applyOverrides(text);
+    }
+
+    public void applyCostOverrides() {
+        com.crtracker.engine.CardDb.applyOverrides(costOverrides());
+    }
+
     public void applyTo(TemplateDetector d) {
         d.threshold = threshold();
         d.riverY = riverY();

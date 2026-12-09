@@ -1,34 +1,39 @@
 package com.crtracker.detect;
 
+import com.crtracker.engine.CardDb;
 import com.crtracker.engine.Match;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
- * Finds card "deploy" icons on screen by template matching.
+ * Finds things on screen by template matching (normalised cross-correlation).
  *
- * When a card is deployed while spectating, the game briefly shows that card's icon at the
- * spot where it was placed. You give this detector small crops of those icons (from your own
- * screenshots, one PNG per card). Each frame it:
- *   1. marks 8x8 blocks of the screen that changed recently (new things appearing),
- *   2. slides every template over only those areas, scoring normalised cross-correlation,
- *   3. reports matches above the threshold, with the owner decided by the colour around the
- *      icon (blue vs red), or by which side of the river it is on if the colour is unclear.
+ * Two kinds of template:
+ *  - Deploy icons (cards and abilities): when a card or ability is used while spectating,
+ *    the game briefly shows its icon where it happened. These pop in, so we only search
+ *    8x8 blocks of the screen that changed recently, which keeps it fast. The owner comes
+ *    from the blue/red colour around the icon, or the side of the river as a fallback.
+ *  - Match events (ids starting "event_"): match start, 2x/overtime/3x, match over. These
+ *    may sit still on screen, so they're searched everywhere, a couple of times a second.
  *
  * Pure Java on ARGB int arrays so it can be unit-tested off the phone.
  */
 public class TemplateDetector {
 
     public static final class Template {
-        public final String cardId;
+        public final String id;
+        public final boolean event;
         final int w, h;
         final float[] zeroMean;   // pixel - mean
         final float norm;         // sqrt(sum(zeroMean^2))
         final float mean, std;
 
-        public Template(String cardId, int[] argb, int w, int h) {
-            this.cardId = cardId;
+        public Template(String id, int[] argb, int w, int h) {
+            this.id = id;
+            this.event = CardDb.isEvent(id);
             this.w = w;
             this.h = h;
             float[] g = gray(argb);
@@ -48,7 +53,9 @@ public class TemplateDetector {
     }
 
     public static final class Detection {
+        /** Card id, ability id ("ability_..."), or event id ("event_..."). */
         public final String cardId;
+        /** Owner for cards/abilities; null for events. */
         public final Match.Side side;
         public final float score;
         public final int x, y;
@@ -61,14 +68,17 @@ public class TemplateDetector {
             this.y = y;
         }
 
+        public boolean isEvent() { return side == null; }
+
         @Override public String toString() {
-            return side + " " + cardId + " " + String.format("%.2f", score) + " @" + x + "," + y;
+            return (side == null ? "EVENT" : side.toString()) + " " + cardId + " "
+                    + String.format("%.2f", score) + " @" + x + "," + y;
         }
     }
 
     // ---- settings -----------------------------------------------------------------------
     public float threshold = 0.80f;
-    /** Only search between these fractions of the screen height (skips the HUD/hand bar). */
+    /** Only search for deploy icons between these fractions of the screen height. */
     public float arenaTop = 0.06f, arenaBottom = 0.80f;
     /** River position as a fraction of height; below it counts as Blue's side. */
     public float riverY = 0.44f;
@@ -76,26 +86,37 @@ public class TemplateDetector {
     public long changeMemoryMs = 900;
     /** Ignore the same card+side again within this window (ms). */
     public long debounceMs = 2500;
+    /** Ignore the same event again within this window (ms). */
+    public long eventDebounceMs = 15000;
+    /** How often to look for match events (ms). */
+    public long eventIntervalMs = 1000;
     /** Mean grey-level change for a block to count as changed. */
     public float blockChangeLevel = 14f;
 
     private static final int BLOCK = 8;
 
-    private final List<Template> templates = new ArrayList<>();
+    private final List<Template> icons = new ArrayList<>();
+    private final List<Template> events = new ArrayList<>();
     private float[] prevGray;
     private long[] blockChangedAt;
     private int fw, fh, bw, bh;
-    private final java.util.Map<String, Long> lastHit = new java.util.HashMap<>();
+    private long lastEventScan = Long.MIN_VALUE / 2;
+    private int eventScanCount = 0;
+    private final Map<String, Long> lastHit = new HashMap<>();
+    /** Where each event template was last found, to search there first. */
+    private final Map<Template, int[]> eventLoc = new HashMap<>();
 
-    public void setTemplates(List<Template> list) {
-        templates.clear();
-        templates.addAll(list);
+    public synchronized void setTemplates(List<Template> list) {
+        icons.clear();
+        events.clear();
+        eventLoc.clear();
+        for (Template t : list) (t.event ? events : icons).add(t);
     }
 
-    public int templateCount() { return templates.size(); }
+    public synchronized int templateCount() { return icons.size() + events.size(); }
 
-    /** Processes one frame. Returns new deploys seen in it (usually 0 or 1). */
-    public List<Detection> process(int[] argb, int w, int h, long nowMs) {
+    /** Processes one frame. Returns what newly appeared in it (usually nothing). */
+    public synchronized List<Detection> process(int[] argb, int w, int h, long nowMs) {
         List<Detection> out = new ArrayList<>();
         float[] g = gray(argb);
         if (prevGray == null || w != fw || h != fh) {
@@ -109,61 +130,43 @@ public class TemplateDetector {
         }
         int changedNow = markChangedBlocks(g, nowMs);
         prevGray = g;
-        if (templates.isEmpty()) return out;
-        // Whole-screen change (menu, transition, screen-off): not a deploy, and slow to search.
+        if (icons.isEmpty() && events.isEmpty()) return out;
+        // Whole-screen change (menu, transition, screen-off): wait for it to settle.
         if (changedNow > bw * bh * 0.4) return out;
 
-        // integral images for fast window mean / variance
-        double[] sum = new double[(w + 1) * (h + 1)];
-        double[] sq = new double[(w + 1) * (h + 1)];
-        for (int y = 0; y < h; y++) {
-            double rs = 0, rq = 0;
-            for (int x = 0; x < w; x++) {
-                float v = g[y * w + x];
-                rs += v; rq += v * v;
-                int i = (y + 1) * (w + 1) + (x + 1);
-                sum[i] = sum[i - (w + 1)] + rs;
-                sq[i] = sq[i - (w + 1)] + rq;
-            }
+        double[][] ii = integrals(g, w, h);
+        double[] sum = ii[0], sq = ii[1];
+
+        if (!icons.isEmpty()) findIcons(argb, g, w, h, sum, sq, nowMs, out);
+        if (!events.isEmpty() && nowMs - lastEventScan >= eventIntervalMs) {
+            lastEventScan = nowMs;
+            findEvents(g, w, h, sum, sq, nowMs, out);
         }
+        return out;
+    }
 
+    // ---- deploy icons -------------------------------------------------------------------
+
+    private void findIcons(int[] argb, float[] g, int w, int h, double[] sum, double[] sq,
+                           long nowMs, List<Detection> out) {
         int y0 = (int) (arenaTop * h), y1 = (int) (arenaBottom * h);
-        // best match per card this frame
-        java.util.Map<String, Detection> best = new java.util.HashMap<>();
-
-        for (Template t : templates) {
+        Map<String, Detection> best = new HashMap<>();
+        for (Template t : icons) {
             if (t.norm < 1e-3f || t.w >= w || t.h >= h) continue;
-            int n = t.w * t.h;
             for (int y = Math.max(0, y0); y + t.h <= Math.min(h, y1); y++) {
                 for (int x = 0; x + t.w <= w; x++) {
                     int cx = (x + t.w / 2) / BLOCK, cy = (y + t.h / 2) / BLOCK;
                     if (nowMs - blockChangedAt[cy * bw + cx] > changeMemoryMs) continue;
-                    double s = rect(sum, w, x, y, t.w, t.h);
-                    double q = rect(sq, w, x, y, t.w, t.h);
-                    double var = q - s * s / n;
-                    if (var < 1e-3) continue;
-                    // Cheap pre-filter: brightness and contrast must roughly match the icon.
-                    double mean = s / n;
-                    if (Math.abs(mean - t.mean) > 28) continue;
-                    double std = Math.sqrt(var / n);
-                    if (std < t.std * 0.6 || std > t.std * 1.6) continue;
-                    float dot = 0;
-                    for (int ty = 0; ty < t.h; ty++) {
-                        int fo = (y + ty) * w + x, to = ty * t.w;
-                        for (int tx = 0; tx < t.w; tx++) dot += t.zeroMean[to + tx] * g[fo + tx];
-                    }
-                    float score = (float) (dot / (t.norm * Math.sqrt(var)));
+                    float score = ncc(t, g, w, sum, sq, x, y);
                     if (score < threshold) continue;
-                    Detection prev = best.get(t.cardId);
+                    Detection prev = best.get(t.id);
                     if (prev == null || score > prev.score) {
-                        best.put(t.cardId, new Detection(t.cardId,
-                                sideAt(argb, w, h, x, y, t.w, t.h), score, x, y));
+                        best.put(t.id, new Detection(t.id, sideAt(argb, w, h, x, y, t.w, t.h), score, x, y));
                     }
                 }
             }
         }
-
-        // If two different cards matched the same spot, keep the stronger one.
+        // If two different templates matched the same spot, keep the stronger one.
         List<Detection> cands = new ArrayList<>(best.values());
         cands.sort((a, b) -> Float.compare(b.score, a.score));
         List<Detection> kept = new ArrayList<>();
@@ -180,7 +183,92 @@ public class TemplateDetector {
             lastHit.put(key, nowMs);
             out.add(d);
         }
-        return out;
+    }
+
+    // ---- match events -------------------------------------------------------------------
+
+    private void findEvents(float[] g, int w, int h, double[] sum, double[] sq, long nowMs,
+                            List<Detection> out) {
+        eventScanCount++;
+        for (Template t : events) {
+            if (t.norm < 1e-3f || t.w >= w || t.h >= h) continue;
+            Long last = lastHit.get(t.id);
+            if (last != null && nowMs - last < eventDebounceMs) continue;
+
+            float bestScore = -1;
+            int bx = 0, by = 0;
+            int[] loc = eventLoc.get(t);
+            if (loc != null) {   // look where it was last time first
+                for (int y = Math.max(0, loc[1] - 12); y <= Math.min(h - t.h, loc[1] + 12); y++)
+                    for (int x = Math.max(0, loc[0] - 12); x <= Math.min(w - t.w, loc[0] + 12); x++) {
+                        float sc = ncc(t, g, w, sum, sq, x, y);
+                        if (sc > bestScore) { bestScore = sc; bx = x; by = y; }
+                    }
+            }
+            // Events appear in the same place every match, so once we know where, a full-screen
+            // search is only needed now and then (in case the layout moved).
+            boolean fullScan = loc == null || eventScanCount % 4 == 0;
+            if (bestScore < threshold && fullScan) {
+                // coarse search of the whole screen, then refine around the best spot
+                for (int y = 0; y + t.h <= h; y += 3)
+                    for (int x = 0; x + t.w <= w; x += 3) {
+                        float sc = ncc(t, g, w, sum, sq, x, y);
+                        if (sc > bestScore) { bestScore = sc; bx = x; by = y; }
+                    }
+                int cx = bx, cy = by;
+                for (int y = Math.max(0, cy - 3); y <= Math.min(h - t.h, cy + 3); y++)
+                    for (int x = Math.max(0, cx - 3); x <= Math.min(w - t.w, cx + 3); x++) {
+                        float sc = ncc(t, g, w, sum, sq, x, y);
+                        if (sc > bestScore) { bestScore = sc; bx = x; by = y; }
+                    }
+            }
+            if (bestScore >= threshold) {
+                eventLoc.put(t, new int[]{bx, by});
+                // several templates can share one event id: debounce by id
+                lastHit.put(t.id, nowMs);
+                boolean dup = false;
+                for (Detection d : out) if (d.cardId.equals(t.id)) dup = true;
+                if (!dup) out.add(new Detection(t.id, null, bestScore, bx, by));
+            }
+        }
+    }
+
+    // ---- shared maths -------------------------------------------------------------------
+
+    /** Correlation of template t with the window at (x, y), or -1 if clearly different. */
+    private static float ncc(Template t, float[] g, int w, double[] sum, double[] sq, int x, int y) {
+        int n = t.w * t.h;
+        double s = rect(sum, w, x, y, t.w, t.h);
+        double q = rect(sq, w, x, y, t.w, t.h);
+        double var = q - s * s / n;
+        if (var < 1e-3) return -1;
+        // Cheap pre-filter: brightness and contrast must roughly match.
+        double mean = s / n;
+        if (Math.abs(mean - t.mean) > 28) return -1;
+        double std = Math.sqrt(var / n);
+        if (std < t.std * 0.6 || std > t.std * 1.6) return -1;
+        float dot = 0;
+        for (int ty = 0; ty < t.h; ty++) {
+            int fo = (y + ty) * w + x, to = ty * t.w;
+            for (int tx = 0; tx < t.w; tx++) dot += t.zeroMean[to + tx] * g[fo + tx];
+        }
+        return (float) (dot / (t.norm * Math.sqrt(var)));
+    }
+
+    private static double[][] integrals(float[] g, int w, int h) {
+        double[] sum = new double[(w + 1) * (h + 1)];
+        double[] sq = new double[(w + 1) * (h + 1)];
+        for (int y = 0; y < h; y++) {
+            double rs = 0, rq = 0;
+            for (int x = 0; x < w; x++) {
+                float v = g[y * w + x];
+                rs += v; rq += v * v;
+                int i = (y + 1) * (w + 1) + (x + 1);
+                sum[i] = sum[i - (w + 1)] + rs;
+                sq[i] = sq[i - (w + 1)] + rq;
+            }
+        }
+        return new double[][]{sum, sq};
     }
 
     private int markChangedBlocks(float[] g, long nowMs) {

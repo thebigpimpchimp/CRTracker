@@ -50,6 +50,24 @@ public class CaptureService extends Service {
     public static volatile boolean running = false;
     /** Shown under the overlay's control bar. */
     public static volatile String status = "";
+    private static CaptureService instance;
+
+    /** A captured frame, kept for teaching (Snap). */
+    public static final class Frame {
+        public final int[] argb;
+        public final int w, h;
+        public final long timeMs;
+        Frame(int[] argb, int w, int h, long timeMs) {
+            this.argb = argb; this.w = w; this.h = h; this.timeMs = timeMs;
+        }
+    }
+
+    /** About the last 2.5 seconds of frames, oldest first. */
+    private static final int RING = 16;
+    private final java.util.ArrayDeque<Frame> ring = new java.util.ArrayDeque<>();
+    private Handler bg;
+    private int captureW;
+    private float fullResScale;
 
     private MediaProjection projection;
     private VirtualDisplay display;
@@ -88,13 +106,15 @@ public class CaptureService extends Service {
 
         worker = new HandlerThread("capture");
         worker.start();
-        Handler bg = new Handler(worker.getLooper());
+        bg = new Handler(worker.getLooper());
+        instance = this;
 
         projection.registerCallback(new MediaProjection.Callback() {
             @Override public void onStop() { main.post(CaptureService.this::stopSelf); }
         }, main);
 
         Prefs prefs = new Prefs(this);
+        prefs.applyCostOverrides();
         prefs.applyTo(detector);
         minFrameGapMs = 1000 / Math.max(1, prefs.captureFps());
 
@@ -103,11 +123,9 @@ public class CaptureService extends Service {
         int w = prefs.captureWidth();
         int h = Math.round(w * (float) Math.max(real.widthPixels, real.heightPixels)
                 / Math.min(real.widthPixels, real.heightPixels));
-        float scale = w / (float) Math.min(real.widthPixels, real.heightPixels) * prefs.templateScale();
-        int loaded = loadTemplates(scale);
-        status = loaded == 0
-                ? "Screen reading on, but no card templates imported"
-                : "Screen reading on · " + loaded + " templates";
+        captureW = w;
+        fullResScale = w / (float) Math.min(real.widthPixels, real.heightPixels) * prefs.templateScale();
+        bg.post(this::reloadTemplatesNow);
 
         reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
         reader.setOnImageAvailableListener(this::onFrame, bg);
@@ -128,7 +146,8 @@ public class CaptureService extends Service {
             Image.Plane plane = img.getPlanes()[0];
             ByteBuffer buf = plane.getBuffer();
             int rowStride = plane.getRowStride(), pixStride = plane.getPixelStride();
-            if (pixels == null || pixels.length != w * h) pixels = new int[w * h];
+            // fresh array each frame: frames are kept in the ring for Snap
+            pixels = new int[w * h];
             for (int y = 0; y < h; y++) {
                 int rowStart = y * rowStride;
                 for (int x = 0; x < w; x++) {
@@ -137,10 +156,21 @@ public class CaptureService extends Service {
                     pixels[y * w + x] = 0xFF000000 | (rr << 16) | (gg << 8) | bb;
                 }
             }
+            synchronized (ring) {
+                ring.addLast(new Frame(pixels, w, h, now));
+                while (ring.size() > RING) ring.removeFirst();
+            }
             List<TemplateDetector.Detection> hits = detector.process(pixels, w, h, now);
             long took = SystemClock.elapsedRealtime() - now;
             for (TemplateDetector.Detection d : hits) {
                 main.post(() -> {
+                    if (d.isEvent()) {
+                        boolean used = Match.get().handleEvent(d.cardId);
+                        String label = CardDb.EVENTS.get(d.cardId);
+                        status = String.format(Locale.US, "%s %s (%.2f)",
+                                used ? "Event:" : "Event (no change):", label, d.score);
+                        return;
+                    }
                     boolean recorded = Match.get().autoPlay(d.side, d.cardId);
                     CardDb.Card c = CardDb.get(d.cardId);
                     status = String.format(Locale.US, "%s %s %s (%.2f, %dms)",
@@ -155,8 +185,33 @@ public class CaptureService extends Service {
         }
     }
 
-    /** Loads every PNG in the templates folder, scaled to capture resolution. */
-    private int loadTemplates(float scale) {
+    /** Copy of the recent frames (oldest first), for the Snap teaching screen. */
+    public static List<Frame> snapshot() {
+        CaptureService c = instance;
+        if (c == null) return new ArrayList<>();
+        synchronized (c.ring) {
+            return new ArrayList<>(c.ring);
+        }
+    }
+
+    /** Re-reads the templates folder (after teaching a new card). */
+    public static void reloadTemplates() {
+        CaptureService c = instance;
+        if (c != null && c.bg != null) c.bg.post(c::reloadTemplatesNow);
+    }
+
+    private void reloadTemplatesNow() {
+        int loaded = loadTemplates();
+        status = loaded == 0
+                ? "Screen reading on · nothing taught yet (tap Snap)"
+                : "Screen reading on · " + loaded + " templates";
+    }
+
+    /**
+     * Loads every PNG in the templates folder at capture resolution. Crops made in the app
+     * ("..__cw270..") are already at a capture width; imported full-size crops are scaled.
+     */
+    private int loadTemplates() {
         List<TemplateDetector.Template> list = new ArrayList<>();
         File[] files = templateDir(this).listFiles();
         if (files != null) {
@@ -165,9 +220,12 @@ public class CaptureService extends Service {
                 if (id == null) continue;
                 Bitmap b = BitmapFactory.decodeFile(f.getAbsolutePath());
                 if (b == null) continue;
+                int madeAt = CardDb.captureWidthFromFileName(f.getName());
+                float scale = madeAt > 0 ? captureW / (float) madeAt : fullResScale;
                 int tw = Math.max(6, Math.round(b.getWidth() * scale));
                 int th = Math.max(6, Math.round(b.getHeight() * scale));
-                Bitmap s = Bitmap.createScaledBitmap(b, tw, th, true);
+                Bitmap s = (tw == b.getWidth() && th == b.getHeight())
+                        ? b : Bitmap.createScaledBitmap(b, tw, th, true);
                 int[] px = new int[tw * th];
                 s.getPixels(px, 0, tw, 0, 0, tw, th);
                 list.add(new TemplateDetector.Template(id, px, tw, th));
@@ -204,6 +262,7 @@ public class CaptureService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        instance = null;
         status = "";
         if (display != null) display.release();
         if (reader != null) reader.close();

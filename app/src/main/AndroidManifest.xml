@@ -22,6 +22,13 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".SnapActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.crtracker.snap"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
         <service
             android:name=".OverlayService"
             android:exported="false"

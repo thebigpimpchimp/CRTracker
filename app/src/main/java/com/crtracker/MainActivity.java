@@ -47,6 +47,8 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
         }
 
+        new Prefs(this).applyCostOverrides();
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(16);
@@ -75,31 +77,58 @@ public class MainActivity extends Activity {
             toast("Overlay layout reset");
         }));
 
-        root.addView(header("Screen reading (optional)"));
-        root.addView(text("Import PNG crops of the card icon the game shows when a card is "
-                + "deployed. Name each file after the card, e.g. hog_rider.png or "
-                + "\"Hog Rider.png\" (add _2, _3 for extra crops of one card).", 13));
-        root.addView(button("3. Import card templates", v -> {
+        root.addView(header("Screen reading (automatic tracking)"));
+        root.addView(text("Screen reading logs cards and abilities as they're played, adjusts "
+                + "elixir straight away, and starts, syncs and stops the tracker by itself. "
+                + "It recognises what you teach it:", 13));
+        root.addView(text("1. Tap \"3. Start screen reading\" below and allow screen capture.\n"
+                + "2. Spectate a match. Right after a card or ability is used, tap Snap on the "
+                + "overlay. The last ~2.5 s of the screen open.\n"
+                + "3. Step to the frame where the icon that pops up is clearest, tap it, fit "
+                + "the box snugly, tap Save as… and pick the card.\n"
+                + "4. Do the same once for each match event: the screen at battle start (box "
+                + "the 3:00 timer), the 2x elixir banner, overtime, 3x elixir, and the end "
+                + "screen. With \"Match start\" taught, the tracker resets and starts on its "
+                + "own. Without it, it starts at the first card it sees.\n"
+                + "Each card only needs teaching once; teach a second picture of a card if it "
+                + "is sometimes missed.", 13));
+        root.addView(button("3. Start screen reading", v -> {
+            if (!OverlayService.running) startOverlay();
+            MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
+        }));
+        root.addView(button("Stop screen reading", v -> stopService(new Intent(this, CaptureService.class))));
+        templatesView = text("", 12);
+        root.addView(templatesView);
+        root.addView(button("Import pictures from Gallery instead", v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("image/*");
             i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startActivityForResult(i, REQ_IMPORT);
         }));
-        templatesView = text("", 12);
-        root.addView(templatesView);
-        root.addView(button("Delete all templates", v -> {
+        root.addView(button("Delete everything taught", v -> {
             File[] fs = CaptureService.templateDir(this).listFiles();
             if (fs != null) for (File f : fs) //noinspection ResultOfMethodCallIgnored
                 f.delete();
+            CaptureService.reloadTemplates();
             refresh();
         }));
-        root.addView(button("4. Start screen reading", v -> {
-            if (!OverlayService.running) startOverlay();
-            MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
-            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
+
+        root.addView(header("Elixir costs"));
+        root.addView(text("Change a cost after a balance update, or add a new Hero's ability. "
+                + "One per line, e.g.\nhog_rider=5\nability_hero_valkyrie=2\n"
+                + "Abilities are named ability_ + the card, e.g. ability_archer_queen.", 13));
+        EditText costs = new EditText(this);
+        costs.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        costs.setMinLines(2);
+        costs.setText(new Prefs(this).costOverrides());
+        root.addView(costs);
+        root.addView(button("Save costs", v -> {
+            List<String> bad = new Prefs(this).setCostOverrides(costs.getText().toString());
+            toast(bad.isEmpty() ? "Costs saved" : "Saved, but didn't understand: " + bad);
         }));
-        root.addView(button("Stop screen reading", v -> stopService(new Intent(this, CaptureService.class))));
 
         root.addView(header("Detector settings"));
         Prefs p = new Prefs(this);
@@ -141,11 +170,24 @@ public class MainActivity extends Activity {
                 + "\nOverlay: " + (OverlayService.running ? "running" : "stopped")
                 + "\nScreen reading: " + (CaptureService.running ? "running" : "stopped"));
         File[] fs = CaptureService.templateDir(this).listFiles();
-        List<String> names = new ArrayList<>();
-        if (fs != null) for (File f : fs) names.add(f.getName());
-        java.util.Collections.sort(names);
-        templatesView.setText(names.isEmpty() ? "No templates yet."
-                : names.size() + " templates: " + String.join(", ", names));
+        java.util.TreeMap<String, Integer> taught = new java.util.TreeMap<>();
+        if (fs != null) for (File f : fs) {
+            String id = CardDb.idFromFileName(f.getName());
+            if (id == null) continue;
+            String label = CardDb.isEvent(id) ? CardDb.EVENTS.get(id) : CardDb.get(id).name;
+            taught.merge(label, 1, Integer::sum);
+        }
+        if (taught.isEmpty()) {
+            templatesView.setText("Nothing taught yet.");
+        } else {
+            StringBuilder sb = new StringBuilder("Taught (" + taught.size() + "): ");
+            for (java.util.Map.Entry<String, Integer> e : taught.entrySet()) {
+                sb.append(e.getKey());
+                if (e.getValue() > 1) sb.append(" ×").append(e.getValue());
+                sb.append(", ");
+            }
+            templatesView.setText(sb.substring(0, sb.length() - 2));
+        }
     }
 
     private void startOverlay() {

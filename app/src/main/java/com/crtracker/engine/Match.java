@@ -30,6 +30,8 @@ public class Match {
 
     private double elapsed = 0;
     private boolean running = false;
+    /** True once a match has finished (end screen seen, or the clock ran out). */
+    private boolean finished = false;
     /** 0 = automatic from clock, otherwise forced 1/2/3. */
     private int forcedMultiplier = 0;
 
@@ -63,10 +65,13 @@ public class Match {
         red.reset();
         elapsed = 0;
         running = false;
+        finished = false;
         forcedMultiplier = 0;
         undoLog.clear();
         changed();
     }
+
+    public boolean isFinished() { return finished; }
 
     /** Nudge the clock if it drifted from the in-game timer. */
     public void shiftClock(double seconds) {
@@ -114,7 +119,10 @@ public class Match {
             elapsed += step;
             dtSeconds -= step;
         }
-        if (elapsed >= MATCH_END) running = false;
+        if (elapsed >= MATCH_END) {
+            running = false;
+            finished = true;
+        }
         changed();
     }
 
@@ -133,6 +141,10 @@ public class Match {
     /** Manual play from the overlay: always recorded. Starts the clock if it wasn't running. */
     public void play(Side side, String cardId) {
         if (!running && elapsed == 0) running = true;
+        if (finished) {   // first play after a finished match = new match
+            reset();
+            running = true;
+        }
         player(side).play(cardId, costOf(side, cardId), elapsed);
         undoLog.add(side);
         changed();
@@ -140,16 +152,62 @@ public class Match {
 
     /**
      * Play reported by screen reading. Ignored when it's almost certainly a repeat sighting of
-     * the same deploy (card still in that player's queue and played within the last few
-     * seconds). Returns true if recorded.
+     * the same deploy (card still in that player's queue, or the same ability, seen within the
+     * last few seconds). If the previous match is over, a play means a new match has begun,
+     * so the tracker resets and starts. Returns true if recorded.
      */
     public boolean autoPlay(Side side, String cardId) {
+        if (finished) {
+            reset();
+            start();
+        }
         PlayerTracker p = player(side);
-        if (!p.isPlausible(cardId)) {
-            double last = p.lastPlayTime(cardId);
+        double last = p.lastPlayTime(cardId);
+        if (CardDb.isAbility(cardId)) {
+            if (last >= 0 && elapsed - last < 2.5) return false;
+        } else if (!p.isPlausible(cardId)) {
             if (last >= 0 && elapsed - last < 6) return false;
         }
         play(side, cardId);
+        return true;
+    }
+
+    /**
+     * A match event recognised on screen. Start resets and starts the tracker; the elixir
+     * phase events snap the clock to the moment they really happen, which corrects drift.
+     * Returns true if it changed anything.
+     */
+    public boolean handleEvent(String event) {
+        switch (event) {
+            case CardDb.EVENT_MATCH_START:
+                // Already tracking a match that just started: nothing to do.
+                if (running && !finished && elapsed < 10) return false;
+                reset();
+                start();
+                return true;
+            case CardDb.EVENT_DOUBLE:
+                return syncTo(DOUBLE_AT);
+            case CardDb.EVENT_OVERTIME:
+                return syncTo(REGULATION);
+            case CardDb.EVENT_TRIPLE:
+                return syncTo(TRIPLE_AT);
+            case CardDb.EVENT_MATCH_END:
+                if (finished) return false;
+                running = false;
+                finished = true;
+                changed();
+                return true;
+        }
+        return false;
+    }
+
+    /** Snap the clock to a known moment if we're tracking and roughly there already. */
+    private boolean syncTo(double moment) {
+        if (finished || Math.abs(elapsed - moment) > 45) return false;
+        elapsed = moment;
+        forcedMultiplier = 0;
+        if (!running) running = true;
+        changed();
         return true;
     }
 
