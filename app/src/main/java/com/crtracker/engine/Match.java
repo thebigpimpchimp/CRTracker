@@ -1,0 +1,168 @@
+package com.crtracker.engine;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * The match: a clock, two players, elixir regeneration and an undo log.
+ * Not thread-safe: call it from one thread (the overlay's main thread).
+ */
+public class Match {
+
+    public enum Side { BLUE, RED }
+
+    public interface Listener { void onMatchChanged(); }
+
+    // ---- timing rules (edit here if Supercell changes them) ------------------------------
+    /** Seconds per elixir at 1x. */
+    public static double BASE_SECONDS_PER_ELIXIR = 2.8;
+    /** Elapsed seconds when double elixir starts (last minute of regulation). */
+    public static double DOUBLE_AT = 120;
+    /** Regulation length in seconds. */
+    public static double REGULATION = 180;
+    /** Elapsed seconds when triple elixir starts (inside overtime). */
+    public static double TRIPLE_AT = 240;
+    /** Total match length including overtime. */
+    public static double MATCH_END = 300;
+
+    public final PlayerTracker blue = new PlayerTracker("Blue");
+    public final PlayerTracker red = new PlayerTracker("Red");
+
+    private double elapsed = 0;
+    private boolean running = false;
+    /** 0 = automatic from clock, otherwise forced 1/2/3. */
+    private int forcedMultiplier = 0;
+
+    private final List<Side> undoLog = new ArrayList<>();
+    private final List<Listener> listeners = new ArrayList<>();
+
+    private static Match instance;
+
+    public static synchronized Match get() {
+        if (instance == null) instance = new Match();
+        return instance;
+    }
+
+    public void addListener(Listener l) { if (!listeners.contains(l)) listeners.add(l); }
+    public void removeListener(Listener l) { listeners.remove(l); }
+
+    private void changed() {
+        for (Listener l : new ArrayList<>(listeners)) l.onMatchChanged();
+    }
+
+    public PlayerTracker player(Side side) { return side == Side.BLUE ? blue : red; }
+
+    // ---- clock --------------------------------------------------------------------------
+
+    public void start() { running = true; changed(); }
+    public void pause() { running = false; changed(); }
+    public boolean isRunning() { return running; }
+
+    public void reset() {
+        blue.reset();
+        red.reset();
+        elapsed = 0;
+        running = false;
+        forcedMultiplier = 0;
+        undoLog.clear();
+        changed();
+    }
+
+    /** Nudge the clock if it drifted from the in-game timer. */
+    public void shiftClock(double seconds) {
+        elapsed = Math.max(0, elapsed + seconds);
+        changed();
+    }
+
+    public double getElapsed() { return elapsed; }
+
+    public int autoMultiplier() {
+        if (elapsed >= TRIPLE_AT) return 3;
+        if (elapsed >= DOUBLE_AT) return 2;
+        return 1;
+    }
+
+    public int multiplier() { return forcedMultiplier != 0 ? forcedMultiplier : autoMultiplier(); }
+    public int getForcedMultiplier() { return forcedMultiplier; }
+
+    /** Cycles auto -> 1x -> 2x -> 3x -> auto. */
+    public void cycleMultiplier() {
+        forcedMultiplier = (forcedMultiplier + 1) % 4;
+        changed();
+    }
+
+    public boolean inOvertime() { return elapsed >= REGULATION; }
+
+    /** Clock text as the game shows it: time remaining in regulation, then in overtime. */
+    public String clockText() {
+        double remaining = elapsed < REGULATION ? REGULATION - elapsed : MATCH_END - elapsed;
+        int s = (int) Math.max(0, Math.ceil(remaining));
+        return (inOvertime() ? "OT " : "") + (s / 60) + ":" + String.format("%02d", s % 60);
+    }
+
+    /** Advance time; call often (e.g. every 100 ms). */
+    public void tick(double dtSeconds) {
+        if (!running || dtSeconds <= 0) return;
+        // Split the step at phase boundaries so the rate changes at the right moment.
+        while (dtSeconds > 1e-9) {
+            double nextBoundary = elapsed < DOUBLE_AT ? DOUBLE_AT
+                    : elapsed < TRIPLE_AT ? TRIPLE_AT : Double.MAX_VALUE;
+            double step = Math.min(dtSeconds, nextBoundary - elapsed);
+            double gain = step * multiplier() / BASE_SECONDS_PER_ELIXIR;
+            blue.addElixir(gain);
+            red.addElixir(gain);
+            elapsed += step;
+            dtSeconds -= step;
+        }
+        if (elapsed >= MATCH_END) running = false;
+        changed();
+    }
+
+    // ---- plays --------------------------------------------------------------------------
+
+    /** Cost to charge for a card, resolving Mirror (= last card + 1). */
+    public double costOf(Side side, String cardId) {
+        if (CardDb.MIRROR.equals(cardId)) {
+            double last = player(side).lastMirrorableCost();
+            return last < 0 ? 0 : last + 1;
+        }
+        CardDb.Card c = CardDb.get(cardId);
+        return c == null ? 0 : c.cost;
+    }
+
+    /** Manual play from the overlay: always recorded. Starts the clock if it wasn't running. */
+    public void play(Side side, String cardId) {
+        if (!running && elapsed == 0) running = true;
+        player(side).play(cardId, costOf(side, cardId), elapsed);
+        undoLog.add(side);
+        changed();
+    }
+
+    /**
+     * Play reported by screen reading. Ignored when it's almost certainly a repeat sighting of
+     * the same deploy (card still in that player's queue and played within the last few
+     * seconds). Returns true if recorded.
+     */
+    public boolean autoPlay(Side side, String cardId) {
+        PlayerTracker p = player(side);
+        if (!p.isPlausible(cardId)) {
+            double last = p.lastPlayTime(cardId);
+            if (last >= 0 && elapsed - last < 6) return false;
+        }
+        play(side, cardId);
+        return true;
+    }
+
+    public void adjustElixir(Side side, double delta) {
+        player(side).adjustElixir(delta);
+        changed();
+    }
+
+    public boolean undo() {
+        if (undoLog.isEmpty()) return false;
+        Side side = undoLog.remove(undoLog.size() - 1);
+        player(side).undo();
+        changed();
+        return true;
+    }
+}
