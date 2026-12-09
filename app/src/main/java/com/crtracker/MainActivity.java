@@ -78,29 +78,28 @@ public class MainActivity extends Activity {
         }));
 
         root.addView(header("Screen reading (automatic tracking)"));
-        root.addView(text("Screen reading logs cards and abilities as they're played, adjusts "
-                + "elixir straight away, and starts, syncs and stops the tracker by itself. "
-                + "It recognises what you teach it:", 13));
-        root.addView(text("1. Tap \"3. Start screen reading\" below and allow screen capture.\n"
-                + "2. Spectate a match. Right after a card or ability is used, tap Snap on the "
-                + "overlay. The last ~2.5 s of the screen open.\n"
-                + "3. Step to the frame where the icon that pops up is clearest, tap it, fit "
-                + "the box snugly, tap Save as… and pick the card.\n"
-                + "4. Do the same once for each match event: the screen at battle start (box "
-                + "the 3:00 timer), the 2x elixir banner, overtime, 3x elixir, and the end "
-                + "screen. With \"Match start\" taught, the tracker resets and starts on its "
-                + "own. Without it, it starts at the first card it sees.\n"
-                + "Each card only needs teaching once; teach a second picture of a card if it "
-                + "is sometimes missed.", 13));
+        root.addView(text("While you spectate, the game shows each player's Cards Played row at "
+                + "the top and bottom of the screen. Screen reading watches those rows: it sees "
+                + "every card each player plays, reads its elixir cost from the card, takes "
+                + "the elixir off straight away, and starts a fresh tracker for each new match. "
+                + "Nothing to teach.\n\n"
+                + "Keep the overlay panels off those two rows (the default positions are "
+                + "fine), or the app can't see them.\n\n"
+                + "If you join a match that's already going, the elixir is a guess until the "
+                + "next match starts.", 13));
         root.addView(button("3. Start screen reading", v -> {
             if (!OverlayService.running) startOverlay();
             MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
             startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
         }));
         root.addView(button("Stop screen reading", v -> stopService(new Intent(this, CaptureService.class))));
+        root.addView(header("Optional: teach extra pictures"));
+        root.addView(text("Not needed for cards. Use Snap on the overlay only if you want the "
+                + "app to spot other things, e.g. champion abilities or the 2x elixir banner "
+                + "(to keep the clock in sync).", 13));
         templatesView = text("", 12);
         root.addView(templatesView);
-        root.addView(button("Import pictures from Gallery instead", v -> {
+        root.addView(button("Import pictures from Gallery", v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("image/*");
@@ -130,18 +129,19 @@ public class MainActivity extends Activity {
             toast(bad.isEmpty() ? "Costs saved" : "Saved, but didn't understand: " + bad);
         }));
 
-        root.addView(header("Detector settings"));
+        root.addView(header("Settings for taught pictures"));
         Prefs p = new Prefs(this);
         threshold = field(root, "Match threshold (0.6–0.95, higher = stricter)", p.threshold());
-        captureWidth = field(root, "Capture width px (bigger = sharper but slower)", p.captureWidth());
-        templateScale = field(root, "Template scale (1.0 if crops are from this phone)", p.templateScale());
+        captureWidth = null;
+        templateScale = null;
         riverY = field(root, "River position (fraction of screen height)", p.riverY());
         arenaTop = field(root, "Arena top (fraction)", p.arenaTop());
         arenaBottom = field(root, "Arena bottom (fraction)", p.arenaBottom());
-        fps = field(root, "Frames per second to check", p.captureFps());
+        fps = field(root, "Frames per second to check (6 recommended: card reading is tuned for it)", p.captureFps());
         root.addView(button("Save settings (restart screen reading to apply)", v -> {
             try {
-                new Prefs(this).save(f(threshold), (int) f(captureWidth), f(templateScale),
+                Prefs old = new Prefs(this);
+                old.save(f(threshold), old.captureWidth(), old.templateScale(),
                         f(riverY), f(arenaTop), f(arenaBottom), (int) f(fps));
                 toast("Saved");
             } catch (NumberFormatException e) {

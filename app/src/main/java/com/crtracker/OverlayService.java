@@ -133,9 +133,11 @@ public class OverlayService extends Service implements Match.Listener {
         controlCollapsed = sp.getBoolean("controlCollapsed", false);
 
         int screenH = getResources().getDisplayMetrics().heightPixels;
-        controlWin = new Win("control", this::buildControlBar, 0, dp1(4));
-        redWin = new Win("red", () -> buildPlayerPanel(Match.Side.RED), 0, dp1(48));
-        blueWin = new Win("blue", () -> buildPlayerPanel(Match.Side.BLUE), 0, screenH - dp1(220));
+        // Keep clear of the game's Cards Played rows (top and bottom of the screen): screen
+        // reading needs to see them.
+        controlWin = new Win("control", this::buildControlBar, 0, (int) (screenH * 0.18f));
+        redWin = new Win("red", () -> buildPlayerPanel(Match.Side.RED), 0, (int) (screenH * 0.24f));
+        blueWin = new Win("blue", () -> buildPlayerPanel(Match.Side.BLUE), 0, (int) (screenH * 0.58f));
         for (Win w : new Win[]{controlWin, redWin, blueWin}) show(w);
 
         match.addListener(this);
@@ -323,7 +325,7 @@ public class OverlayService extends Service implements Match.Listener {
             TextView t = label("?", Color.WHITE, 12);
             t.setGravity(Gravity.CENTER);
             t.setBackground(rounded(Color.argb(255, 40, 40, 56), 6));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(62), dp(36));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(44), dp(56));
             lp.rightMargin = dp(3);
             handRow.addView(t, lp);
             pv.hand[i] = t;
@@ -372,7 +374,9 @@ public class OverlayService extends Service implements Match.Listener {
         }
         for (String a : p.abilitiesUsed()) if (!abilities.contains(a)) abilities.add(a);
 
-        String key = String.join(",", revealed) + "|" + String.join(",", abilities);
+        StringBuilder imgKey = new StringBuilder();
+        for (String id : revealed) imgKey.append(CardImages.get(id) != null ? '1' : '0');
+        String key = String.join(",", revealed) + "|" + String.join(",", abilities) + "|" + imgKey;
         if (key.equals(pv.deckKey) || pv.deckRow == null) return;
         pv.deckKey = key;
         float saved = s;
@@ -380,7 +384,15 @@ public class OverlayService extends Service implements Match.Listener {
         pv.deckRow.removeAllViews();
         for (String id : revealed) {
             CardDb.Card c = CardDb.get(id);
-            pv.deckRow.addView(button(c == null ? id : c.shortName(), v -> match.play(side, id)));
+            android.graphics.Bitmap img = CardImages.get(id);
+            TextView b = button(c == null ? id : c.shortName(), v -> match.play(side, id));
+            if (img != null) {
+                b.setBackground(new android.graphics.drawable.BitmapDrawable(getResources(), img));
+                b.setText("");
+                b.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(32)));
+                ((LinearLayout.LayoutParams) b.getLayoutParams()).leftMargin = dp(2);
+            }
+            pv.deckRow.addView(b);
         }
         for (String a : abilities) {
             CardDb.Card c = CardDb.get(a);
@@ -493,12 +505,34 @@ public class OverlayService extends Service implements Match.Listener {
         for (int i = 0; i < 4; i++) {
             String id = hand.get(i);
             CardDb.Card c = id == null ? null : CardDb.get(id);
-            pv.hand[i].setText(c == null ? "?" : c.shortName() + "\n" + costLabel(side, c));
-            pv.hand[i].setAlpha(c == null ? 0.5f : 1f);
+            TextView t = pv.hand[i];
+            android.graphics.Bitmap img = CardImages.get(id);
+            Object shown = t.getTag();
+            if (img != null) {
+                if (shown != img) {
+                    android.graphics.drawable.BitmapDrawable d =
+                            new android.graphics.drawable.BitmapDrawable(getResources(), img);
+                    d.setFilterBitmap(true);
+                    t.setBackground(d);
+                    t.setTag(img);
+                    t.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                    t.setShadowLayer(4, 0, 0, Color.BLACK);
+                }
+                t.setText(c != null && c.cost > 0 ? String.valueOf(c.cost) : "");
+            } else {
+                if (shown != null || t.getBackground() == null) {
+                    t.setBackground(roundedScaled(Color.argb(255, 40, 40, 56), 6, scale));
+                    t.setTag(null);
+                    t.setGravity(Gravity.CENTER);
+                }
+                t.setText(c == null ? "?" : c.shortName() + "\n" + costLabel(side, c));
+            }
+            t.setAlpha(c == null ? 0.5f : 1f);
         }
         String next = p.next();
         CardDb.Card nc = next == null ? null : CardDb.get(next);
-        pv.nextText.setText("next: " + (nc == null ? "?" : nc.shortName()));
+        pv.nextText.setText("next: " + (nc == null ? "?" : nc.shortName()
+                + (CardDb.isDynamic(next) && nc.cost > 0 ? " (" + nc.cost + ")" : "")));
         rebuildDeckRow(side, pv, p, scale);
     }
 
@@ -655,6 +689,13 @@ public class OverlayService extends Service implements Match.Listener {
         GradientDrawable d = new GradientDrawable();
         d.setColor(color);
         d.setCornerRadius(dp(radiusDp));
+        return d;
+    }
+
+    private GradientDrawable roundedScaled(int color, int radiusDp, float scale) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(radiusDp * scale * getResources().getDisplayMetrics().density);
         return d;
     }
 

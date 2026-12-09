@@ -208,4 +208,28 @@ public class EngineTest {
         assertEquals(CardDb.EVENT_MATCH_START, CardDb.idFromFileName("event_match_start__cw270_1.png"));
         assertEquals("ability_monk", CardDb.idFromFileName("ability_monk_2.png"));
     }
+
+    @Test
+    public void spectatorCardsChargeWhenCostArrives() {
+        try {
+            Match m = new Match();
+            m.start();
+            CardDb.dynamic("r0", "R1", 0);                  // cost not read yet
+            m.play(Match.Side.RED, "r0");
+            assertEquals(5.0, m.red.getElixir(), EPS);
+            CardDb.dynamic("r0", "R1", 4);
+            m.resolveCost(Match.Side.RED, "r0", 4);
+            assertEquals(1.0, m.red.getElixir(), EPS);
+            m.resolveCost(Match.Side.RED, "r0", 4);         // only charged once
+            assertEquals(1.0, m.red.getElixir(), EPS);
+            m.red.adjustElixir(10);
+            m.play(Match.Side.RED, "r0");                   // later plays use the known cost
+            assertEquals(6.0, m.red.getElixir(), EPS);
+            assertFalse(CardDb.all().contains(CardDb.get("r0")));   // not in the picker
+            CardDb.clearDynamic();
+            assertNull(CardDb.get("r0"));
+        } finally {
+            CardDb.clearDynamic();
+        }
+    }
 }

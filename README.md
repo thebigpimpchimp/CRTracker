@@ -67,61 +67,53 @@ picture, so viewers see it too.
 
 ## Automatic tracking (screen reading)
 
-With screen reading on, the app watches the screen and, for both players:
+When you spectate, the game shows a **Cards Played** row for each player: red at the top,
+blue at the bottom. Each card appears there the first time it's played, and a card pops
+up in its slot every time it's played again, while the counter goes up. Screen reading
+watches those rows (about 6 times a second) and:
 
-- logs every **card** and **champion/Hero ability** it recognises and takes its elixir
-  cost off straight away (it checks about 6 times a second),
-- **resets and starts** the tracker when a match starts,
-- **re-syncs the clock** when double elixir, overtime and triple elixir begin,
-- **stops** at the end screen. The next card it sees after that begins a new match.
+- logs every card each player plays, the moment they play it,
+- reads each card's **elixir cost from the badge on the card** and takes it off straight
+  away,
+- shows each card's picture in the overlay's hand boxes,
+- starts a fresh tracker for **each new match** on its own.
 
-It recognises what you **teach** it, which you do inside the app:
+**Nothing to teach.** It was built and tested on a real 24-minute spectating video (8
+matches). It caught about 99% of plays, matching the game's own counters, and read every
+legible cost correctly.
 
-1. In the app, tap **3. Start screen reading** and allow screen capture.
-2. Spectate. Right after a card or ability is used, tap **Snap** on the control bar. The
-   last ~2.5 seconds of the screen open, with the overlay hidden.
-3. Use **◀ Earlier / Later ▶** to find the frame where the icon that popped up is
-   clearest. Tap it to place the yellow box and fit the box snugly with **W−/W+/H−/H+**
-   (the zoomed preview in the corner helps). Then **Save as…** and pick the card or
-   ability. You can box several things from the same snap.
-4. Teach each **match event** once, the same way:
-   - **⏱ Match start**: snap at battle start and box the **3:00** timer.
-   - **⏱ Double elixir / Overtime / Triple elixir**: box the banner the game shows.
-   - **⏱ Match over**: box something on the end screen.
-   Without "Match start", the tracker starts at the first card it sees.
+To use it: in the app tap **3. Start screen reading**, allow screen capture, and spectate.
+The line under the control bar says *Reading the Cards Played rows ✓* once it has found them.
 
-Each card only needs teaching once. If one is sometimes missed, teach a second picture of
-it. **Delete everything taught** in the app starts over.
+Things to know:
+- **Keep the overlay panels off the two Cards Played rows.** The default positions are
+  clear of them; use **Reset overlay layout** if you moved things there.
+- **Joining a match already in progress:** cards are tracked from then on, but elixir is
+  a guess until the next match starts.
+- **Costs 8 and 9** (Golem, Three Musketeers) weren't in the footage it learned from, so
+  their badge may not be read. Those plays are logged without an elixir cost.
+- **Champion abilities** aren't shown in the Cards Played rows, so they aren't seen
+  automatically. Use the ⚡ buttons, or teach them with Snap (below).
+- If your phone draws the game's buttons at a different size, the app tries other sizes
+  for a few seconds until it finds the rows.
 
-**Elixir costs** for every card and ability are built in and can be changed in the app
-(**Elixir costs** section), e.g. `hog_rider=5`. For a new Hero, add its ability like
-`ability_hero_valkyrie=2`, then teach its icon.
+### Optional: teach extra pictures with Snap
 
-Built-in abilities: Archer Queen 1, Golden Knight 1, Skeleton King 2, Mighty Miner 1,
-Monk 1, Little Prince 3, Goblinstein 2, Boss Bandit 1, Barbarian King 3 (pre-release
-figure), and Heroes: Knight 2, Giant 2, Mini P.E.K.K.A 1, Musketeer 3, Ice Golem 2,
-Wizard 1. Champions show their ability as a purple ⚡ button on the panel. A Hero's ⚡
-button appears after its ability is first used (Heroes look like normal cards until then).
+Not needed for cards. Snap teaches the app to recognise other things on screen, e.g.
+champion ability icons, or the 2x / overtime / 3x banners to keep the elixir clock in
+sync:
 
-**Tuning** (settings in the app; restart screen reading after saving):
+1. Tap **Snap** on the control bar right after it happens. The last ~2.5 seconds open.
+2. Find the clearest frame, tap the thing to box it, fit the box, **Save as…**, pick
+   what it is.
 
-| Problem | Fix |
-|---|---|
-| Plays missed | Teach a second picture of that card, or lower **Match threshold** (e.g. 0.75) |
-| Wrong cards logged | Raise **Match threshold** (e.g. 0.85); box icons more snugly |
-| Wrong player | Change **River position** (where the river is, as a fraction of screen height from the top) |
-| Phone gets hot or lags | Lower **Frames per second** or **Capture width** (changing capture width means re-teaching) |
-
-The owner of a play comes from the blue or red colour around the icon, or the side of
-the river it landed on if the colour is unclear.
-
-You can still import cropped screenshots from the Gallery instead of using Snap: name
-them after the card (`hog_rider.png`, `ability_monk.png`, `event_match_start.png`).
+**Elixir costs** for named cards and abilities can be changed in the app (**Elixir
+costs**), e.g. `ability_hero_valkyrie=2`.
 
 ## Limitations
 
-- **Screen reading has not been tested against the real game yet.** It is unit-tested
-  on synthetic images only. The tracking logic, elixir rules, and the
+- The spectator reading was tuned on one phone's footage. If it can't find the rows on
+  yours, send a screen recording and it can be re-tuned. The tracking logic, elixir rules, and the
   detector's matching are covered by tests (`app/src/test`); the Android screens and
   services have not been run on a device yet. Expect to tune the settings above.
 - **Elixir timing rules** are constants at the top of `engine/Match.java`: double elixir in
@@ -144,7 +136,9 @@ app/src/main/java/com/crtracker/
   engine/CardDb.java          card names + costs
   engine/PlayerTracker.java   hand cycle + elixir for one player
   engine/Match.java           clock, elixir phases, both players, undo
-  detect/TemplateDetector.java  screen-reading matcher (plain Java)
+  detect/SpectateReader.java  reads the Cards Played rows (plays, costs, new matches)
+  detect/TemplateDetector.java  matcher for pictures taught with Snap
+app/src/main/assets/          Cards Played landmark + cost-badge digits learned from footage
   OverlayService.java         floating panels
   CaptureService.java         screen capture -> detector -> match
   SnapActivity.java           teaching screen (Snap)

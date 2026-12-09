@@ -26,6 +26,7 @@ import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.WindowManager;
 
+import com.crtracker.detect.SpectateReader;
 import com.crtracker.detect.TemplateDetector;
 import com.crtracker.engine.CardDb;
 import com.crtracker.engine.Match;
@@ -75,6 +76,9 @@ public class CaptureService extends Service {
     private HandlerThread worker;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final TemplateDetector detector = new TemplateDetector();
+    private SpectateReader spectate;
+    private String taughtStatus = "";
+    private long lastStatusMs = 0;
     private long lastFrame = 0;
     private long minFrameGapMs = 160;
     private int[] pixels;
@@ -118,9 +122,17 @@ public class CaptureService extends Service {
         prefs.applyTo(detector);
         minFrameGapMs = 1000 / Math.max(1, prefs.captureFps());
 
+        try {
+            spectate = new SpectateReader(getAssets().open("cards_played_label.txt"),
+                    getAssets().open("cost_digits.txt"));
+        } catch (java.io.IOException e) {
+            Log.w(TAG, "spectator data missing", e);
+        }
+
         DisplayMetrics real = realMetrics();
-        // Portrait-sized capture; the system scales the screen down for us.
-        int w = prefs.captureWidth();
+        // Portrait-sized capture at the width the spectator reader was built for;
+        // the system scales the screen down for us.
+        int w = SpectateReader.CANON_W;
         int h = Math.round(w * (float) Math.max(real.widthPixels, real.heightPixels)
                 / Math.min(real.widthPixels, real.heightPixels));
         captureW = w;
@@ -160,6 +172,19 @@ public class CaptureService extends Service {
                 ring.addLast(new Frame(pixels, w, h, now));
                 while (ring.size() > RING) ring.removeFirst();
             }
+            if (spectate != null) {
+                List<SpectateReader.Event> evs = spectate.process(pixels, w, h, now);
+                for (SpectateReader.Event e : evs) main.post(() -> onSpectate(e));
+                if (now - lastStatusMs > 1000 && evs.isEmpty()) {
+                    lastStatusMs = now;
+                    boolean found = spectate.rowsFound();
+                    String rows = found
+                            ? "Reading the Cards Played rows ✓" + (spectate.scale() != 1f
+                                ? String.format(Locale.US, " (size %.0f%%)", 100 / spectate.scale()) : "")
+                            : "Looking for the Cards Played rows…";
+                    status = rows + (taughtStatus.isEmpty() ? "" : " · " + taughtStatus);
+                }
+            }
             List<TemplateDetector.Detection> hits = detector.process(pixels, w, h, now);
             long took = SystemClock.elapsedRealtime() - now;
             for (TemplateDetector.Detection d : hits) {
@@ -185,6 +210,52 @@ public class CaptureService extends Service {
         }
     }
 
+    /** Spectator rows: new match, card played, cost read, card picture. (Main thread.) */
+    private void onSpectate(SpectateReader.Event e) {
+        Match m = Match.get();
+        switch (e.kind) {
+            case NEW_MATCH:
+                CardDb.clearDynamic();
+                CardImages.clear();
+                m.newMatchFromScreen();
+                status = e.midMatch
+                        ? "Joined a match in progress: elixir is a guess until the next match"
+                        : "New match: tracking started";
+                return;
+            case PLAY: {
+                String id = slotId(e.side, e.slot);
+                CardDb.dynamic(id, slotName(e.side, e.slot), e.cost);
+                m.play(e.side, id);
+                CardDb.Card c = CardDb.get(id);
+                status = String.format(Locale.US, "Auto: %s played card %d (%s)", e.side,
+                        e.slot + 1, c != null && c.cost > 0 ? c.cost + " elixir" : "cost not read yet");
+                return;
+            }
+            case COST: {
+                String id = slotId(e.side, e.slot);
+                CardDb.dynamic(id, slotName(e.side, e.slot), e.cost);
+                if (e.cost > 0) m.resolveCost(e.side, id, e.cost);
+                return;
+            }
+            case CARD_IMAGE: {
+                Bitmap b = Bitmap.createBitmap(e.image, e.imageW, e.imageH, Bitmap.Config.ARGB_8888);
+                String id = slotId(e.side, e.slot);
+                CardDb.dynamic(id, slotName(e.side, e.slot), 0);
+                CardImages.put(id, b);
+                m.notifyChanged();                // redraw the overlay with the picture
+                return;
+            }
+        }
+    }
+
+    static String slotId(Match.Side side, int slot) {
+        return (side == Match.Side.RED ? "r" : "b") + slot;
+    }
+
+    static String slotName(Match.Side side, int slot) {
+        return (side == Match.Side.RED ? "R" : "B") + (slot + 1);
+    }
+
     /** Copy of the recent frames (oldest first), for the Snap teaching screen. */
     public static List<Frame> snapshot() {
         CaptureService c = instance;
@@ -202,9 +273,7 @@ public class CaptureService extends Service {
 
     private void reloadTemplatesNow() {
         int loaded = loadTemplates();
-        status = loaded == 0
-                ? "Screen reading on · nothing taught yet (tap Snap)"
-                : "Screen reading on · " + loaded + " templates";
+        taughtStatus = loaded == 0 ? "" : loaded + " taught pictures";
     }
 
     /**

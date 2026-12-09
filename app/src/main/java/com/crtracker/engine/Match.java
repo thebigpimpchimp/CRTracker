@@ -211,6 +211,21 @@ public class Match {
         return true;
     }
 
+    /** A spectator card's cost was read after it was already played: charge it now. */
+    public void resolveCost(Side side, String cardId, int cost) {
+        if (cost <= 0) return;
+        if (player(side).chargeLateCost(cardId, cost) > 0) changed();
+    }
+
+    /** Ask listeners to redraw (e.g. a card picture arrived). */
+    public void notifyChanged() { changed(); }
+
+    /** New match seen on screen (spectator rows). */
+    public void newMatchFromScreen() {
+        reset();
+        start();
+    }
+
     public void adjustElixir(Side side, double delta) {
         player(side).adjustElixir(delta);
         changed();

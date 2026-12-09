@@ -108,6 +108,22 @@ public class PlayerTracker {
         return true;
     }
 
+    /**
+     * The card's cost became known after it was played (spectator badge read a moment later):
+     * charge it now for any of its plays that were recorded at 0. Returns elixir charged.
+     */
+    public double chargeLateCost(String cardId, double cost) {
+        double total = 0;
+        for (int i = 0; i < history.size(); i++) {
+            if (history.get(i).equals(cardId) && charged.get(i) == 0 && cost > 0) {
+                charged.set(i, cost);
+                total += cost;
+            }
+        }
+        elixir = Math.max(0, elixir - total);
+        return total;
+    }
+
     /** Time of this player's most recent play of the card/ability, or -1. */
     public double lastPlayTime(String cardId) {
         for (int i = history.size() - 1; i >= 0; i--) {

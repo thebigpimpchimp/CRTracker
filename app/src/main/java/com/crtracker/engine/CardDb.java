@@ -24,6 +24,8 @@ public final class CardDb {
         public int cost;
         /** Champion/Hero ability: costs elixir but is not a card in the cycle. */
         public final boolean ability;
+        /** A card seen in a spectator slot (identity = slot); not in the picker. */
+        boolean dynamic;
         private final String shortLabel;
 
         Card(String id, String name, int cost, boolean ability, String shortLabel) {
@@ -165,7 +167,7 @@ public final class CardDb {
      * Everything not mentioned goes back to its default cost. Returns problems found.
      */
     public static synchronized List<String> applyOverrides(String text) {
-        for (Card c : CARDS.values()) c.cost = c.defaultCost;
+        for (Card c : CARDS.values()) if (!c.dynamic) c.cost = c.defaultCost;
         List<String> problems = new ArrayList<>();
         if (text == null) return problems;
         for (String part : text.split("[,\\n;]")) {
@@ -208,9 +210,34 @@ public final class CardDb {
         return CARDS.containsKey(id);
     }
 
+    /**
+     * A card read from the spectator rows: "r3" = red's 4th slot. The cost is filled in once
+     * its badge has been read (0 until then, -1 if it couldn't be read).
+     */
+    public static synchronized Card dynamic(String id, String name, int cost) {
+        Card c = CARDS.get(id);
+        if (c == null || !c.dynamic) {
+            c = new Card(id, name, Math.max(0, cost), false, name);
+            c.dynamic = true;
+            CARDS.put(id, c);
+        }
+        if (cost > 0) c.cost = cost;
+        return c;
+    }
+
+    public static synchronized void clearDynamic() {
+        CARDS.values().removeIf(c -> c.dynamic);
+    }
+
+    public static boolean isDynamic(String id) {
+        Card c = CARDS.get(id);
+        return c != null && c.dynamic;
+    }
+
     /** All cards sorted by name, for the picker. */
     public static List<Card> all() {
-        List<Card> list = new ArrayList<>(CARDS.values());
+        List<Card> list = new ArrayList<>();
+        for (Card c : CARDS.values()) if (!c.dynamic) list.add(c);
         Collections.sort(list, (a, b) -> a.name.compareToIgnoreCase(b.name));
         return list;
     }
