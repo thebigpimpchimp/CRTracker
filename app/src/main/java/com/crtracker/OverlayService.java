@@ -6,6 +6,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
@@ -37,15 +38,14 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Floating overlay: a control bar plus one draggable panel per player.
+ * Floating overlay: a control bar plus one panel per player.
  *
- * Each player panel shows elixir, the 4 cards in hand (or "?"), the next card, and a row of
- * that player's known cards — tap one to log that the player just played it. "+" opens a
- * searchable list of every card for cards not seen yet.
+ * Every window can be dragged (by its title) and resized (drag the ⤡ corner). Each player
+ * panel can be hidden from the control bar, and the control bar can be shrunk to just the
+ * clock. Positions, sizes and what's hidden are remembered.
  */
 public class OverlayService extends Service implements Match.Listener {
 
-    public static final String ACTION_STOP = "com.crtracker.STOP_OVERLAY";
     private static final String CHANNEL = "overlay";
     public static boolean running = false;
 
@@ -53,15 +53,49 @@ public class OverlayService extends Service implements Match.Listener {
     private static final int RED = Color.rgb(255, 75, 75);
     private static final int ELIXIR = Color.rgb(214, 80, 230);
     private static final int PANEL_BG = Color.argb(215, 16, 16, 24);
+    private static final int BTN_BG = Color.argb(255, 55, 55, 75);
+    private static final int BTN_OFF = Color.argb(255, 35, 35, 45);
+
+    private static final float MIN_SCALE = 0.5f, MAX_SCALE = 2.2f;
 
     private WindowManager wm;
+    private SharedPreferences sp;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Match match = Match.get();
     private long lastTick;
-    private boolean showDeckRows = true;
 
-    private View controlBar, bluePanel, redPanel, picker;
-    private TextView clockText, playPauseBtn, multBtn, statusText;
+    /** Scale used by the UI helpers while a window is being built. */
+    private float s = 1f;
+
+    /** One floating window: where it is, how big, whether shown. */
+    private final class Win {
+        final String key;
+        final Runnable builder;
+        View view;
+        int x, y;
+        float scale;
+        boolean visible;
+
+        Win(String key, Runnable builder, int defX, int defY) {
+            this.key = key;
+            this.builder = builder;
+            x = sp.getInt(key + ".x", defX);
+            y = sp.getInt(key + ".y", defY);
+            scale = sp.getFloat(key + ".scale", 1f);
+            visible = sp.getBoolean(key + ".visible", true);
+        }
+
+        void save() {
+            sp.edit().putInt(key + ".x", x).putInt(key + ".y", y)
+                    .putFloat(key + ".scale", scale).putBoolean(key + ".visible", visible).apply();
+        }
+    }
+
+    private Win controlWin, blueWin, redWin;
+    private View picker;
+    private boolean showDeckRows, controlCollapsed;
+
+    private TextView clockText, playPauseBtn, multBtn, statusText, blueToggle, redToggle;
     private final PanelViews blueViews = new PanelViews(), redViews = new PanelViews();
 
     private static final class PanelViews {
@@ -77,7 +111,7 @@ public class OverlayService extends Service implements Match.Listener {
             long now = SystemClock.elapsedRealtime();
             match.tick((now - lastTick) / 1000.0);
             lastTick = now;
-            if (!match.isRunning()) refresh();   // keep status text fresh while paused
+            if (!match.isRunning()) refresh();
             main.postDelayed(this, 100);
         }
     };
@@ -86,20 +120,20 @@ public class OverlayService extends Service implements Match.Listener {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stopSelf();
-            return START_NOT_STICKY;
-        }
         if (running) return START_NOT_STICKY;
         running = true;
         startAsForeground();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        buildControlBar();
-        redPanel = buildPlayerPanel(Match.Side.RED, redViews);
-        bluePanel = buildPlayerPanel(Match.Side.BLUE, blueViews);
-        addFloating(controlBar, 0, dp(4), false);
-        addFloating(redPanel, 0, dp(48), false);
-        addFloating(bluePanel, 0, getResources().getDisplayMetrics().heightPixels - dp(220), false);
+        sp = getSharedPreferences("overlay", MODE_PRIVATE);
+        showDeckRows = sp.getBoolean("rows", true);
+        controlCollapsed = sp.getBoolean("controlCollapsed", false);
+
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        controlWin = new Win("control", this::buildControlBar, 0, dp1(4));
+        redWin = new Win("red", () -> buildPlayerPanel(Match.Side.RED), 0, dp1(48));
+        blueWin = new Win("blue", () -> buildPlayerPanel(Match.Side.BLUE), 0, screenH - dp1(220));
+        for (Win w : new Win[]{controlWin, redWin, blueWin}) show(w);
+
         match.addListener(this);
         lastTick = SystemClock.elapsedRealtime();
         main.post(ticker);
@@ -112,20 +146,17 @@ public class OverlayService extends Service implements Match.Listener {
         running = false;
         main.removeCallbacks(ticker);
         match.removeListener(this);
-        for (View v : new View[]{controlBar, bluePanel, redPanel, picker}) removeSafely(v);
+        if (controlWin != null) for (Win w : new Win[]{controlWin, redWin, blueWin}) removeSafely(w.view);
+        removeSafely(picker);
         super.onDestroy();
     }
 
     @Override public void onMatchChanged() { refresh(); }
 
-    // ---- foreground notification --------------------------------------------------------
-
     private void startAsForeground() {
         NotificationManager nm = getSystemService(NotificationManager.class);
-        if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Overlay",
-                    NotificationManager.IMPORTANCE_LOW));
-        }
+        nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Overlay",
+                NotificationManager.IMPORTANCE_LOW));
         Notification n = new Notification.Builder(this, CHANNEL)
                 .setContentTitle("CR Tracker overlay is on")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
@@ -138,7 +169,30 @@ public class OverlayService extends Service implements Match.Listener {
         }
     }
 
-    // ---- UI building --------------------------------------------------------------------
+    // ---- window management --------------------------------------------------------------
+
+    /** (Re)builds a window at its current scale and adds it if visible. */
+    private void show(Win w) {
+        removeSafely(w.view);
+        w.view = null;
+        if (!w.visible) return;
+        s = w.scale;
+        w.builder.run();          // sets w.view
+        s = 1f;
+        WindowManager.LayoutParams lp = baseParams(false);
+        lp.x = w.x;
+        lp.y = w.y;
+        wm.addView(w.view, lp);
+        refresh();
+    }
+
+    private void setVisible(Win w, boolean visible) {
+        w.visible = visible;
+        w.save();
+        main.post(() -> show(w));   // posted: the tap may come from the window being removed
+    }
+
+    // ---- control bar --------------------------------------------------------------------
 
     private void buildControlBar() {
         LinearLayout bar = row();
@@ -152,43 +206,67 @@ public class OverlayService extends Service implements Match.Listener {
         clockText.setMinWidth(dp(64));
         bar.addView(clockText);
 
-        playPauseBtn = button("▶", v -> {
-            if (match.isRunning()) match.pause(); else match.start();
-        });
-        bar.addView(playPauseBtn);
-        bar.addView(button("−1s", v -> match.shiftClock(-1)));
-        bar.addView(button("+1s", v -> match.shiftClock(1)));
-        multBtn = button("auto", v -> match.cycleMultiplier());
-        bar.addView(multBtn);
-        bar.addView(button("Undo", v -> match.undo()));
-        bar.addView(button("Reset", v -> match.reset()));
-        bar.addView(button("Rows", v -> {
-            showDeckRows = !showDeckRows;
-            blueViews.deckRow.setVisibility(showDeckRows ? View.VISIBLE : View.GONE);
-            redViews.deckRow.setVisibility(showDeckRows ? View.VISIBLE : View.GONE);
+        if (!controlCollapsed) {
+            playPauseBtn = button("▶", v -> {
+                if (match.isRunning()) match.pause(); else match.start();
+            });
+            bar.addView(playPauseBtn);
+            bar.addView(button("−1s", v -> match.shiftClock(-1)));
+            bar.addView(button("+1s", v -> match.shiftClock(1)));
+            multBtn = button("auto", v -> match.cycleMultiplier());
+            bar.addView(multBtn);
+            bar.addView(button("Undo", v -> match.undo()));
+            bar.addView(button("Reset", v -> match.reset()));
+            blueToggle = button("Blue", v -> setVisible(blueWin, !blueWin.visible));
+            bar.addView(blueToggle);
+            redToggle = button("Red", v -> setVisible(redWin, !redWin.visible));
+            bar.addView(redToggle);
+            bar.addView(button("Rows", v -> {
+                showDeckRows = !showDeckRows;
+                sp.edit().putBoolean("rows", showDeckRows).apply();
+                applyRowVisibility();
+            }));
+            bar.addView(button("✕", v -> stopSelf()));
+        } else {
+            playPauseBtn = null;
+            multBtn = null;
+            blueToggle = null;
+            redToggle = null;
+        }
+        // shrink / expand the bar itself
+        bar.addView(button(controlCollapsed ? "»" : "«", v -> {
+            controlCollapsed = !controlCollapsed;
+            sp.edit().putBoolean("controlCollapsed", controlCollapsed).apply();
+            main.post(() -> show(controlWin));
         }));
-        bar.addView(button("✕", v -> stopSelf()));
+        TextView corner = resizeCorner();
+        bar.addView(corner);
 
         LinearLayout col = column();
         col.addView(bar);
         statusText = label("", Color.LTGRAY, 10);
         statusText.setVisibility(View.GONE);
         col.addView(statusText);
-        controlBar = col;
-        makeDraggable(controlBar, grip);
+        controlWin.view = col;
+        makeDraggable(controlWin, grip);
+        makeResizable(controlWin, corner);
     }
 
-    private View buildPlayerPanel(Match.Side side, PanelViews pv) {
+    // ---- player panels ------------------------------------------------------------------
+
+    private void buildPlayerPanel(Match.Side side) {
+        Win win = side == Match.Side.BLUE ? blueWin : redWin;
+        PanelViews pv = side == Match.Side.BLUE ? blueViews : redViews;
         int color = side == Match.Side.BLUE ? BLUE : RED;
+
         LinearLayout panel = column();
         GradientDrawable bg = rounded(PANEL_BG, 10);
-        bg.setStroke(dp(2), color);
+        bg.setStroke(Math.max(1, dp(2)), color);
         panel.setBackground(bg);
-        panel.setPadding(dp(6), dp(4), dp(6), dp(6));
+        panel.setPadding(dp(6), dp(4), dp(6), dp(4));
 
-        // header: name, elixir, bar, -1 / +1
         LinearLayout header = row();
-        TextView name = label(side == Match.Side.BLUE ? "● BLUE" : "● RED", color, 13);
+        TextView name = label(side == Match.Side.BLUE ? "⠿ BLUE" : "⠿ RED", color, 13);
         name.setPadding(0, 0, dp(8), 0);
         header.addView(name);
         pv.elixirText = label("5.0", ELIXIR, 18);
@@ -203,9 +281,9 @@ public class OverlayService extends Service implements Match.Listener {
         header.addView(pv.leakText);
         header.addView(button("−1", v -> match.adjustElixir(side, -1)));
         header.addView(button("+1", v -> match.adjustElixir(side, 1)));
+        header.addView(button("Hide", v -> setVisible(win, false)));
         panel.addView(header);
 
-        // hand
         LinearLayout handRow = row();
         handRow.setPadding(0, dp(4), 0, dp(2));
         for (int i = 0; i < 4; i++) {
@@ -222,27 +300,43 @@ public class OverlayService extends Service implements Match.Listener {
         handRow.addView(pv.nextText);
         panel.addView(handRow);
 
-        // known deck row (tap to log a play)
+        // bottom: tap row for logging plays + resize corner
+        LinearLayout bottom = row();
         pv.deckRow = row();
         pv.deckRow.setPadding(0, dp(2), 0, 0);
-        panel.addView(pv.deckRow);
+        pv.deckRow.setVisibility(showDeckRows ? View.VISIBLE : View.GONE);
+        pv.deckKey = "";
+        bottom.addView(pv.deckRow, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        TextView corner = resizeCorner();
+        bottom.addView(corner);
+        panel.addView(bottom);
 
-        makeDraggable(panel, name);
-        return panel;
+        win.view = panel;
+        // build the tap buttons at the same scale as the rest of the panel
+        rebuildDeckRow(side, pv, match.player(side).revealed(), win.scale);
+        makeDraggable(win, name);
+        makeResizable(win, corner);
     }
 
-    private void rebuildDeckRow(Match.Side side, PanelViews pv, List<String> revealed) {
+    private void applyRowVisibility() {
+        if (blueViews.deckRow != null) blueViews.deckRow.setVisibility(showDeckRows ? View.VISIBLE : View.GONE);
+        if (redViews.deckRow != null) redViews.deckRow.setVisibility(showDeckRows ? View.VISIBLE : View.GONE);
+    }
+
+    private void rebuildDeckRow(Match.Side side, PanelViews pv, List<String> revealed, float scale) {
         String key = String.join(",", revealed);
-        if (key.equals(pv.deckKey)) return;
+        if (key.equals(pv.deckKey) || pv.deckRow == null) return;
         pv.deckKey = key;
+        float saved = s;
+        s = scale;
         pv.deckRow.removeAllViews();
         for (String id : revealed) {
             CardDb.Card c = CardDb.get(id);
             pv.deckRow.addView(button(c == null ? id : c.shortName(), v -> match.play(side, id)));
         }
-        if (revealed.size() < 8) {
-            pv.deckRow.addView(button(" + ", v -> openPicker(side)));
-        }
+        if (revealed.size() < 8) pv.deckRow.addView(button(" + ", v -> openPicker(side)));
+        s = saved;
     }
 
     // ---- card picker --------------------------------------------------------------------
@@ -288,9 +382,9 @@ public class OverlayService extends Service implements Match.Listener {
             }
         };
         search.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            public void onTextChanged(CharSequence s, int a, int b, int c) {}
-            public void afterTextChanged(Editable s) { fill.run(); }
+            public void beforeTextChanged(CharSequence q, int a, int b, int c) {}
+            public void onTextChanged(CharSequence q, int a, int b, int c) {}
+            public void afterTextChanged(Editable e) { fill.run(); }
         });
         fill.run();
 
@@ -304,19 +398,31 @@ public class OverlayService extends Service implements Match.Listener {
     // ---- refresh ------------------------------------------------------------------------
 
     private void refresh() {
-        if (clockText == null) return;
-        clockText.setText(match.clockText() + "  x" + match.multiplier());
-        playPauseBtn.setText(match.isRunning() ? "❚❚" : "▶");
-        int f = match.getForcedMultiplier();
-        multBtn.setText(f == 0 ? "auto" : "x" + f);
-        String status = CaptureService.running ? CaptureService.status : "";
-        statusText.setVisibility(status.isEmpty() ? View.GONE : View.VISIBLE);
-        statusText.setText(status);
-        refreshPlayer(Match.Side.BLUE, match.blue, blueViews);
-        refreshPlayer(Match.Side.RED, match.red, redViews);
+        if (controlWin == null) return;
+        if (controlWin.view != null && clockText != null) {
+            clockText.setText(match.clockText() + "  x" + match.multiplier());
+            if (playPauseBtn != null) playPauseBtn.setText(match.isRunning() ? "❚❚" : "▶");
+            if (multBtn != null) {
+                int f = match.getForcedMultiplier();
+                multBtn.setText(f == 0 ? "auto" : "x" + f);
+            }
+            markToggle(blueToggle, blueWin.visible);
+            markToggle(redToggle, redWin.visible);
+            String status = CaptureService.running ? CaptureService.status : "";
+            statusText.setVisibility(status.isEmpty() || controlCollapsed ? View.GONE : View.VISIBLE);
+            statusText.setText(status);
+        }
+        if (blueWin.view != null) refreshPlayer(Match.Side.BLUE, match.blue, blueViews, blueWin.scale);
+        if (redWin.view != null) refreshPlayer(Match.Side.RED, match.red, redViews, redWin.scale);
     }
 
-    private void refreshPlayer(Match.Side side, PlayerTracker p, PanelViews pv) {
+    private void markToggle(TextView t, boolean on) {
+        if (t == null) return;
+        ((GradientDrawable) t.getBackground()).setColor(on ? BTN_BG : BTN_OFF);
+        t.setAlpha(on ? 1f : 0.5f);
+    }
+
+    private void refreshPlayer(Match.Side side, PlayerTracker p, PanelViews pv, float scale) {
         double e = p.getElixir();
         pv.elixirText.setText(String.format(Locale.US, "%.1f", e));
         pv.elixirBar.setProgress((int) Math.round(e * 10));
@@ -332,7 +438,7 @@ public class OverlayService extends Service implements Match.Listener {
         String next = p.next();
         CardDb.Card nc = next == null ? null : CardDb.get(next);
         pv.nextText.setText("next: " + (nc == null ? "?" : nc.shortName()));
-        rebuildDeckRow(side, pv, p.revealed());
+        rebuildDeckRow(side, pv, p.revealed(), scale);
     }
 
     private String costLabel(Match.Side side, CardDb.Card c) {
@@ -343,37 +449,27 @@ public class OverlayService extends Service implements Match.Listener {
         return String.valueOf(c.cost);
     }
 
-    // ---- window helpers -----------------------------------------------------------------
+    // ---- touch: drag and resize ---------------------------------------------------------
 
     private WindowManager.LayoutParams baseParams(boolean focusable) {
-        int type = Build.VERSION.SDK_INT >= 26
-                ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                : WindowManager.LayoutParams.TYPE_PHONE;
         int flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
         if (!focusable) flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                type, flags, PixelFormat.TRANSLUCENT);
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP | Gravity.START;
         return lp;
     }
 
-    private void addFloating(View v, int x, int y, boolean focusable) {
-        WindowManager.LayoutParams lp = baseParams(focusable);
-        lp.x = x;
-        lp.y = y;
-        wm.addView(v, lp);
-    }
-
     @SuppressLint("ClickableViewAccessibility")
-    private void makeDraggable(View window, View handle) {
+    private void makeDraggable(Win w, View handle) {
         handle.setOnTouchListener(new View.OnTouchListener() {
             int startX, startY;
             float downX, downY;
 
             @Override public boolean onTouch(View v, MotionEvent ev) {
-                WindowManager.LayoutParams lp = (WindowManager.LayoutParams) window.getLayoutParams();
+                WindowManager.LayoutParams lp = (WindowManager.LayoutParams) w.view.getLayoutParams();
                 if (lp == null) return false;
                 switch (ev.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
@@ -383,7 +479,13 @@ public class OverlayService extends Service implements Match.Listener {
                     case MotionEvent.ACTION_MOVE:
                         lp.x = startX + (int) (ev.getRawX() - downX);
                         lp.y = startY + (int) (ev.getRawY() - downY);
-                        wm.updateViewLayout(window, lp);
+                        wm.updateViewLayout(w.view, lp);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        w.x = lp.x;
+                        w.y = lp.y;
+                        w.save();
                         return true;
                 }
                 return false;
@@ -391,10 +493,67 @@ public class OverlayService extends Service implements Match.Listener {
         });
     }
 
+    /**
+     * Drag the corner right/down to grow the window, left/up to shrink it. While dragging,
+     * the window previews the new size; on release it is rebuilt at that size so text stays
+     * sharp and the window fits its contents.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private void makeResizable(Win w, View corner) {
+        corner.setOnTouchListener(new View.OnTouchListener() {
+            float downX, downY, startScale, newScale;
+            int startW;
+
+            @Override public boolean onTouch(View v, MotionEvent ev) {
+                View root = w.view;
+                if (root == null) return false;
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = ev.getRawX(); downY = ev.getRawY();
+                        startScale = newScale = w.scale;
+                        startW = Math.max(1, root.getWidth());
+                        root.setPivotX(0);
+                        root.setPivotY(0);
+                        return true;
+                    case MotionEvent.ACTION_MOVE: {
+                        float d = ((ev.getRawX() - downX) + (ev.getRawY() - downY)) / 2f;
+                        newScale = clamp(startScale * (1f + d / startW));
+                        float preview = newScale / startScale;
+                        root.setScaleX(preview);
+                        root.setScaleY(preview);
+                        return true;
+                    }
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        root.setScaleX(1f);
+                        root.setScaleY(1f);
+                        if (Math.abs(newScale - w.scale) > 0.01f) {
+                            w.scale = newScale;
+                            w.save();
+                            main.post(() -> show(w));
+                        }
+                        return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    private static float clamp(float v) { return Math.max(MIN_SCALE, Math.min(MAX_SCALE, v)); }
+
     private void removeSafely(View v) {
         if (v == null || wm == null) return;
         try { wm.removeView(v); } catch (Exception ignored) {}
         if (v == picker) picker = null;
+    }
+
+    // ---- UI helpers (scaled by s) -------------------------------------------------------
+
+    private TextView resizeCorner() {
+        TextView c = label("⤡", Color.LTGRAY, 16);
+        c.setGravity(Gravity.CENTER);
+        c.setPadding(dp(8), dp(2), dp(2), dp(2));
+        return c;
     }
 
     private LinearLayout row() {
@@ -414,7 +573,7 @@ public class OverlayService extends Service implements Match.Listener {
         TextView t = new TextView(this);
         t.setText(text);
         t.setTextColor(color);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp * s);
         return t;
     }
 
@@ -422,7 +581,7 @@ public class OverlayService extends Service implements Match.Listener {
         TextView b = label(text, Color.WHITE, 11);
         b.setGravity(Gravity.CENTER);
         b.setPadding(dp(6), dp(4), dp(6), dp(4));
-        b.setBackground(rounded(Color.argb(255, 55, 55, 75), 6));
+        b.setBackground(rounded(BTN_BG, 6));
         b.setOnClickListener(l);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -438,7 +597,13 @@ public class OverlayService extends Service implements Match.Listener {
         return d;
     }
 
+    /** dp scaled by the window being built. */
     private int dp(float v) {
+        return Math.round(v * s * getResources().getDisplayMetrics().density);
+    }
+
+    /** dp without window scale (for default positions). */
+    private int dp1(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 }

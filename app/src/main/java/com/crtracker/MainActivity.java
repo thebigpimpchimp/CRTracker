@@ -64,6 +64,16 @@ public class MainActivity extends Activity {
                         Uri.parse("package:" + getPackageName())))));
         root.addView(button("2. Start overlay", v -> startOverlay()));
         root.addView(button("Stop overlay", v -> stopService(new Intent(this, OverlayService.class))));
+        root.addView(text("Drag a panel by its title, resize it with the ⤡ corner, and use the "
+                + "Blue / Red buttons on the control bar to hide or show each player. "
+                + "« shrinks the control bar to just the clock.", 13));
+        root.addView(button("Reset overlay layout (positions, sizes, hidden panels)", v -> {
+            boolean wasRunning = OverlayService.running;
+            stopService(new Intent(this, OverlayService.class));
+            getSharedPreferences("overlay", MODE_PRIVATE).edit().clear().apply();
+            if (wasRunning) statusView.postDelayed(this::startOverlay, 300);
+            toast("Overlay layout reset");
+        }));
 
         root.addView(header("Screen reading (optional)"));
         root.addView(text("Import PNG crops of the card icon the game shows when a card is "

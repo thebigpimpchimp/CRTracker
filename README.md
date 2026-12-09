@@ -45,13 +45,18 @@ phone.
 
 1. Open the app: tap **1. Allow drawing over other apps**, then **2. Start overlay**.
 2. Switch to Clash Royale and open the match you're spectating.
-3. Three floating pieces appear, and each can be dragged:
-   - **Control bar** (drag by ⠿): clock and elixir speed, ▶/❚❚, −1s/+1s to line the clock
-     up with the game's timer, **auto/x1/x2/x3** to force an elixir speed, **Undo**,
-     **Reset** (do this between matches), **Rows** (hides the tap rows once screen
-     reading is doing the work), and ✕ to close.
-   - **RED panel** and **BLUE panel** (drag by the name): elixir, hand, next card, and the
-     tap row.
+3. Three floating pieces appear:
+   - **Control bar**: clock and elixir speed, ▶/❚❚, −1s/+1s to line the clock up with the
+     game's timer, **auto/x1/x2/x3** to force an elixir speed, **Undo**, **Reset** (do this
+     between matches), **Blue** / **Red** to hide or show each player's panel, **Rows**
+     (hides the tap rows once screen reading is doing the work), ✕ to close, and **«** to
+     shrink the bar to just the clock (**»** brings it back).
+   - **RED panel** and **BLUE panel**: elixir, hand, next card, and the tap row. **Hide**
+     on a panel hides it; bring it back with **Blue** / **Red** on the control bar.
+   - **Move** any piece by dragging its title (⠿). **Resize** it by dragging the **⤡**
+     corner: right/down makes it bigger, left/up smaller (50%–220%).
+   - Positions, sizes and hidden panels are remembered. If a panel gets lost off-screen,
+     use **Reset overlay layout** in the app.
 4. Press ▶ when the battle starts. Logging the first play also starts the clock.
 5. Use **−1 / +1** on a panel for things the tracker can't see: champion abilities,
    Elixir Collector, the elixir from an Elixir Golem dying, or a drifting estimate. The
